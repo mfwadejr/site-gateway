@@ -605,3 +605,7 @@ Verified: `node --check` on both touched browser scripts; a live `node src/serve
 - **Sort choices are remembered.** Sorting on Certificates, Performance, Logs, and Backup history is kept per browser across page reloads.
 - **Back to default order.** A third click on a sorted heading returns the table to its default order.
 - **Complete backups leave out the icon cache.** The Search-only tier's local icon cache is rebuildable and is no longer included; assigned icons, uploaded icons, and any mirrored icon library still are. The manual and README say so.
+
+## v0.18.2
+
+- **Fixed: Access List in the proxy host Edit dialog.** The Access List dropdown in the Edit dialog was not wired to the save or load code, so choosing a list had no effect, the dialog always showed "Public — no Access List", and saving any edit to a protected host silently removed its list. The dropdown now loads the host's current list and saves your choice. Hosts assigned from the Access Lists page were never affected, but if you edited a protected proxy host with an earlier version, check that it still shows its list.
