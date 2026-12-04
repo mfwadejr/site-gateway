@@ -650,3 +650,8 @@ Verified: `node --check` on both touched browser scripts; a live `node src/serve
 ## v0.18.7
 
 - **Logs Method filter always lists the common methods** (GET, POST, HEAD, PUT, PATCH, DELETE, OPTIONS), plus any unusual ones (such as PROPFIND) found in the loaded requests, instead of only the methods in the current 100 requests. Choosing one that is not in the loaded set shows no matching requests.
+
+## v0.18.8
+
+- **Needs attention opens the failing domain.** Clicking a "DNS check failed" item now opens the Certificates page with that domain's detail panel already open (error code and hint).
+- **Certificates counts agree with the dashboard.** A domain whose DNS check is failing is counted under Needs attention (and no longer under Healthy) on the Certificates page, including when you click the count to filter.

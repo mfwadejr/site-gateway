@@ -294,7 +294,7 @@ function renderDashboard() {
   const severityClass = item => `severity-${item.severity === "warning" ? "warning" : "critical"}`;
   $("#attention-list").innerHTML = data.attention.length ? data.attention.map(item => item.kind === "drift"
     ? `<div class="attention-tile drift-tile ${severityClass(item)}"><span class="status-dot ${severityDot(item)}"></span><span class="attention-copy"><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.message)}</small></span>${canAdmin() ? '<button type="button" class="button secondary" data-drift-resync>Resync now</button>' : ""}</div>`
-    : `<${item.target ? "button" : "div"} class="attention-tile ${severityClass(item)} ${item.target ? "issue-link" : ""}" ${item.target ? `data-issue-target="${escapeHtml(item.target)}"` : ""}><span class="status-dot ${severityDot(item)}"></span><span class="attention-copy"><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.message)}</small></span></${item.target ? "button" : "div"}>`
+    : `<${item.target ? "button" : "div"} class="attention-tile ${severityClass(item)} ${item.target ? "issue-link" : ""}" ${item.target ? `data-issue-target="${escapeHtml(item.target)}"` : ""}${item.kind === "dns" ? ` data-issue-domain="${escapeHtml(item.name)}"` : ""}><span class="status-dot ${severityDot(item)}"></span><span class="attention-copy"><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.message)}</small></span></${item.target ? "button" : "div"}>`
   ).join("") : '<div class="all-clear"><span class="status-dot running"></span><span>Everything looks good — no issues to review.</span></div>';
   $("#activity-list").innerHTML = data.activity.length ? data.activity.slice(0, 5).map(item => `<div class="activity-tile"><span class="activity-mark ${item.status === "error" ? "bad" : item.status === "warning" ? "warn" : ""}">${item.status === "error" || item.status === "warning" ? "!" : "✓"}</span><span class="activity-copy"><strong>${escapeHtml(item.message)}</strong><small title="${escapeHtml(formatTime(item.at))}">${escapeHtml(formatRelativeTime(item.at))}</small></span></div>`).join("") : '<p class="quiet-state">No recent activity.</p>';
 }
@@ -350,11 +350,13 @@ function proxyCard(proxy) {
 
 
 // --- Certificates view --------------------------------------------------------------
+// A route whose DNS lookup is failing counts as needing attention even when its certificate is still valid.
+function certDnsFailing(row) { const item = row?.readiness; return Boolean(item && item.enabled !== false && item.dns && !item.dns.healthy); }
 const CERT_FILTERS = {
-  healthy: cert => cert.status === "healthy",
+  healthy: (cert, row) => cert.status === "healthy" && !certDnsFailing(row),
   within30: cert => certDays(cert) != null && certDays(cert) > 0 && certDays(cert) <= certWindow("warningDays", 30),
   within7: cert => certDays(cert) != null && certDays(cert) > 0 && certDays(cert) <= certWindow("criticalDays", 7),
-  attention: cert => ["warning", "critical", "expired", "mismatch"].includes(cert.status),
+  attention: (cert, row) => ["warning", "critical", "expired", "mismatch"].includes(cert.status) || certDnsFailing(row),
   pending: cert => cert.status === "pending",
 };
 const CERT_STATUS_RANK = { expired: 0, mismatch: 1, critical: 2, warning: 3, healthy: 4, pending: 5 };
@@ -384,9 +386,12 @@ function renderCertificates() {
   $("#cert-last-checked").textContent = `Last checked ${formatTime(data.checkedAt)} · ${stale ? "data may be stale" : "current"}`;
   const routes = state.readiness?.routes || [];
   state.certRows = data.certificates.map(cert => ({ cert, readiness: routes.find(item => item.domain === cert.domain) || null }));
+  // The Healthy and Needs attention counts include DNS failures, so this page agrees with the dashboard's Needs attention list.
+  $("#cert-healthy").textContent = state.certRows.filter(row => CERT_FILTERS.healthy(row.cert, row)).length;
+  $("#cert-warning").textContent = state.certRows.filter(row => CERT_FILTERS.attention(row.cert, row)).length;
   const certTerm = state.search.certificates;
   const certSort = state.certSort || { key: "days", dir: "asc" }, certFilter = CERT_FILTERS[state.certFilter] ? state.certFilter : null;
-  const visibleCertRows = state.certVisibleRows = sortCertRows(state.certRows.filter(row => matchesSearch(certTerm, row.cert.domain) && (!certFilter || CERT_FILTERS[certFilter](row.cert))), certSort);
+  const visibleCertRows = state.certVisibleRows = sortCertRows(state.certRows.filter(row => matchesSearch(certTerm, row.cert.domain) && (!certFilter || CERT_FILTERS[certFilter](row.cert, row))), certSort);
   document.querySelectorAll("#certificates-view [data-cert-sort]").forEach(btn => { const on = btn.dataset.certSort === certSort.key; btn.closest("th").setAttribute("aria-sort", on ? (certSort.dir === "asc" ? "ascending" : "descending") : "none"); btn.querySelector(".sort-arrow").textContent = on ? (certSort.dir === "asc" ? "▲" : "▼") : ""; });
   document.querySelectorAll("#certificates-view [data-cert-filter]").forEach(btn => { const on = btn.dataset.certFilter === certFilter; btn.classList.toggle("active", on); btn.setAttribute("aria-pressed", on ? "true" : "false"); });
   $("#certificate-list").innerHTML = !state.certRows.length ? '<tr><td colspan="7" class="quiet-state">No HTTPS domains are configured.</td></tr>' : !visibleCertRows.length ? `<tr><td colspan="7" class="quiet-state">${certFilter ? "No certificates match this filter." : "No matches."}</td></tr>` : visibleCertRows.map((row, index) => {
@@ -1002,7 +1007,7 @@ $("#logout").addEventListener("click", async () => { await fetch("/api/logout", 
 //     an attention item's view -------------------------------------------------------------
 $("#check-health").addEventListener("click", async event => { const button = event.currentTarget; button.disabled = true; button.textContent = "Checking…"; try { const result = await api("/api/health/check", { method:"POST" }); state.dashboard = result.dashboard; state.certificates = result.certificates; state.readiness = { routes:result.readiness }; renderCertificates(); toast("Certificate and domain checks completed."); } catch (error) { toast(error.message, "error"); } finally { button.disabled = false; button.textContent = "Run certificate check"; } });
 $("#download-support")?.addEventListener("click", () => { location.href = "/api/support-report"; });
-$("#attention-list").addEventListener("click", event => { const target = event.target.closest("[data-issue-target]")?.dataset.issueTarget; if (target) { const [view, adminTab] = target.split("/"); state.view = view; if (view === "administration" && adminTab) state.adminTab = adminTab; render(); loadFeatureView().catch(error => toast(error.message, "error")); } });
+$("#attention-list").addEventListener("click", event => { const tile = event.target.closest("[data-issue-target]"), target = tile?.dataset.issueTarget, domain = tile?.dataset.issueDomain; if (target) { const [view, adminTab] = target.split("/"); state.view = view; if (view === "administration" && adminTab) state.adminTab = adminTab; render(); Promise.resolve(loadFeatureView()).then(() => { if (domain) { const row = state.certRows?.find(item => item.cert.domain === domain); if (row) openCertificateDetail(row); } }).catch(error => toast(error.message, "error")); } });
 $("#attention-list").addEventListener("click", async event => {
   const button = event.target.closest("[data-drift-resync]");
   if (!button) return;
