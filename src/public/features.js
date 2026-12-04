@@ -596,9 +596,47 @@ function renderDockerPanel() {
   toggle.disabled = !socketMounted;
   tile.querySelector(".status-dot").className = `status-dot ${socketMounted ? "running" : "idle"}`;
   tile.querySelector("#docker-integration-help").textContent = socketMounted
-    ? "Site Gateway reads the Docker socket read-only to list running containers."
+    ? (state.config?.docker?.allowNetworkJoin ? "Site Gateway lists running containers and, because you allowed it below, can join Docker networks (read/write access)." : "Site Gateway only lists running containers. It sends no commands that change anything.")
     : "Docker socket not detected — mount /var/run/docker.sock into this container to enable container selection.";
   control.classList.toggle("is-disabled", !socketMounted);
+  renderDockerJoinPanel(integrations, enabled);
+}
+// Optional second switch: lets Site Gateway join Docker networks (needs read/write use of the Docker socket).
+function renderDockerJoinPanel(integrations, dockerEnabled) {
+  let box = integrations.querySelector("#docker-join-box");
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "docker-join-box";
+    box.className = "docker-join-box";
+    box.innerHTML = '<label class="check-control"><input id="docker-join-toggle" type="checkbox"><span>Let Site Gateway join Docker networks</span></label><p class="muted docker-join-why"><strong>Why this needs more access:</strong> To join a network, Site Gateway must send a "connect" command to Docker. Docker has no "network changes only" permission, so this switch lets Site Gateway give commands to Docker beyond listing containers. Site Gateway only ever sends connect and disconnect for networks, but anything that can write to the Docker socket could, in principle, control every container on this machine. Leave this off unless you need it. (Mounting the socket as read-only does not help: that only protects the socket file, not what Docker will accept through it.)</p><div id="docker-join-list"></div>';
+    integrations.append(box);
+    box.querySelector("#docker-join-toggle").addEventListener("change", async event => {
+      const checkbox = event.currentTarget;
+      if (checkbox.checked && !await themedConfirm("Allow read/write Docker access?", "Site Gateway will be allowed to send connect and disconnect commands for Docker networks. Because Docker cannot limit access to just that, anything able to use the Docker socket could control the containers on this machine. Only turn this on if you need Site Gateway to reach containers on other networks.", "Allow")) { checkbox.checked = false; return; }
+      checkbox.disabled = true;
+      try { state.settings = await api("/api/settings", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dockerIntegration: { enabled: true, allowNetworkJoin: checkbox.checked } }) }); state.config = await api("/api/config"); toast(checkbox.checked ? "Site Gateway can now join Docker networks." : "Joining Docker networks is turned off."); }
+      catch (error) { checkbox.checked = !checkbox.checked; toast(error.message, "error"); }
+      finally { checkbox.disabled = false; renderDockerPanel(); }
+    });
+    box.querySelector("#docker-join-list").addEventListener("click", async event => {
+      const button = event.target.closest("[data-leave-network]"); if (!button) return;
+      const network = button.dataset.leaveNetwork;
+      if (!await themedConfirm(`Leave the ${network} network?`, `Site Gateway will leave "${network}" and stop rejoining it. Proxy hosts that point at containers only on that network will stop working.`, "Leave network")) return;
+      try { await api("/api/docker/networks/disconnect", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ network }) }); toast(`Left ${network}.`); }
+      catch (error) { toast(error.message, "error"); }
+      renderDockerPanel();
+    });
+  }
+  const allowed = state.config?.docker?.allowNetworkJoin === true || state.settings?.dockerIntegration?.allowNetworkJoin === true;
+  box.classList.toggle("hidden", !dockerEnabled);
+  const toggle = box.querySelector("#docker-join-toggle"); toggle.checked = allowed;
+  const list = box.querySelector("#docker-join-list");
+  if (!dockerEnabled || !allowed) { list.innerHTML = ""; return; }
+  api("/api/docker/networks").then(info => {
+    const rows = (info.current || []).map(name => `<div class="docker-network-row"><span class="status-dot running"></span><strong>${extendedEscape(name)}</strong>${(info.saved || []).includes(name) ? `<small class="muted">joined by Site Gateway and rejoined on every start</small><button type="button" class="button secondary danger-text" data-leave-network="${extendedEscape(name)}">Remove</button>` : '<small class="muted">set up outside Site Gateway</small>'}</div>`);
+    const missing = (info.saved || []).filter(name => !(info.current || []).includes(name)).map(name => `<div class="docker-network-row"><span class="status-dot bad"></span><strong>${extendedEscape(name)}</strong><small class="danger-text">saved but not joined${(info.issues || []).find(issue => issue.network === name) ? `: ${extendedEscape(info.issues.find(issue => issue.network === name).message)}` : ""}</small><button type="button" class="button secondary danger-text" data-leave-network="${extendedEscape(name)}">Remove</button></div>`);
+    list.innerHTML = `<p class="eyebrow">Networks Site Gateway is on</p>${rows.join("") || '<p class="quiet-state">Not reported.</p>'}${missing.join("")}`;
+  }).catch(error => { list.innerHTML = `<p class="muted">${extendedEscape(error.message)}</p>`; });
 }
 // Adds the "Pick from running containers" button beside every target field, and keeps its
 // visibility in step with the integration's current state.
@@ -621,35 +659,56 @@ function decorateContainerPickers() {
     wrap.querySelector(".container-picker-trigger").classList.toggle("hidden", !available);
   }
 }
-document.addEventListener("click", async event => {
-  const trigger = event.target.closest(".container-picker-trigger"); if (!trigger) return;
-  event.preventDefault();
-  const input = trigger.closest(".target-with-picker")?.querySelector("input"); if (!input) return;
+async function openContainerPicker(input) {
   const dialog = featureDialog("container-picker-dialog");
   dialog.innerHTML = '<form method="dialog" class="dialog-card"><div class="dialog-heading"><div><p class="eyebrow">Docker</p><h2>Running containers</h2></div></div><p class="muted">Loading containers…</p><div class="dialog-actions"><button value="cancel" class="button secondary">Cancel</button></div></form>';
-  dialog.showModal();
-  let containers = [];
-  try { containers = (await api("/api/docker/containers")).containers || []; }
+  if (!dialog.open) dialog.showModal();
+  let result;
+  try { result = await api("/api/docker/containers"); }
   catch (error) {
     dialog.innerHTML = `<form method="dialog" class="dialog-card"><div class="dialog-heading"><div><p class="eyebrow">Docker</p><h2>Containers unavailable</h2></div></div><p class="muted">${extendedEscape(error.message)}</p><div class="dialog-actions"><button value="cancel" class="button secondary">Close</button></div></form>`;
     return;
   }
+  const containers = result.containers || [], canJoin = result.canJoinNetworks === true, ownName = result.ownName || "Site-Gateway";
   const choices = containers.map(container => {
     const ports = container.ports?.length ? container.ports.join(", ") : "no published container ports";
-    const detail = container.reachable ? `${container.image} · ports ${ports}` : `${container.image} · ${container.reason}`;
-    return `<button type="button" class="container-choice ${container.reachable ? "" : "unreachable"}" ${container.reachable ? `data-container-name="${extendedEscape(container.name)}" data-container-port="${container.ports?.[0] || ""}"` : "disabled"}><strong>${extendedEscape(container.name)}</strong><small>${extendedEscape(detail)}</small></button>`;
+    const networkLine = container.networks?.length ? `On ${container.networks.map(extendedEscape).join(", ")}` : "No network reported";
+    if (container.reachable) {
+      const note = container.useIp ? `<small class="container-note">Docker's default network cannot look up names, so the address ${extendedEscape(container.ip)} is used. It can change when the container restarts; a custom network is more reliable.</small>` : "";
+      return `<button type="button" class="container-choice" data-container-name="${extendedEscape(container.name)}" data-container-port="${container.ports?.[0] || ""}"${container.useIp ? ` data-container-ip="${extendedEscape(container.ip)}"` : ""}><strong>${extendedEscape(container.name)} <span class="via-tag ready-tag">Ready</span></strong><small>${extendedEscape(container.image)} · ports ${extendedEscape(ports)}</small><small>${networkLine}${container.via ? ` · Site Gateway reaches it through ${extendedEscape(container.via)}` : ""}</small>${note}</button>`;
+    }
+    const actions = (container.joinableNetworks || []).map(network => canJoin
+      ? `<button type="button" class="button secondary" data-connect-network="${extendedEscape(network)}">Connect to ${extendedEscape(network)}</button>`
+      : `<code class="copy-command" title="Run this on the Docker host, then reopen this list">docker network connect ${extendedEscape(network)} ${extendedEscape(ownName)}</code>`).join("");
+    const help = !canJoin && actions ? '<small class="container-note">Run the command on the Docker host, or turn on "Let Site Gateway join Docker networks" under Administration → System.</small>' : "";
+    return `<div class="container-choice unreachable"><strong>${extendedEscape(container.name)} <span class="via-tag">Different network</span></strong><small>${extendedEscape(container.image)} · ${networkLine}</small><small>${extendedEscape(container.reason)}</small>${actions ? `<div class="container-actions">${actions}</div>` : ""}${help}</div>`;
   }).join("");
-  dialog.innerHTML = `<form method="dialog" class="dialog-card"><div class="dialog-heading"><div><p class="eyebrow">Docker</p><h2>Running containers</h2></div></div><p class="muted">Containers that do not share a Docker network with Site Gateway are dimmed — Site Gateway could not reach them by name. You can always type a target by hand instead.</p><div class="container-picker-list">${choices || '<p class="quiet-state">No running containers were reported.</p>'}</div><div class="dialog-actions"><button value="cancel" class="button secondary">Cancel</button></div></form>`;
-  dialog.querySelector(".container-picker-list")?.addEventListener("click", pickEvent => {
+  dialog.innerHTML = `<form method="dialog" class="dialog-card"><div class="dialog-heading"><div><p class="eyebrow">Docker</p><h2>Running containers</h2></div></div><p class="muted">Pick a container marked Ready. A container on a different Docker network is like a room behind a closed door: Site Gateway can't reach it until they share a network. You can always type a target by hand instead.</p><div class="container-picker-list">${choices || '<p class="quiet-state">No running containers were reported.</p>'}</div><div class="dialog-actions"><button value="cancel" class="button secondary">Cancel</button></div></form>`;
+  dialog.querySelector(".container-picker-list")?.addEventListener("click", async pickEvent => {
+    const connect = pickEvent.target.closest("[data-connect-network]");
+    if (connect) {
+      const network = connect.dataset.connectNetwork;
+      if (!await themedConfirm(`Join the ${network} network?`, `Site Gateway will join the Docker network "${network}" so it can reach the containers on it. Site Gateway remembers this and rejoins the network whenever it starts. You can remove it later under Administration → System.`, "Join network")) return;
+      connect.disabled = true; connect.textContent = "Connecting…";
+      try { await api("/api/docker/networks/connect", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ network }) }); toast(`Site Gateway joined ${network}.`); }
+      catch (error) { toast(error.message, "error"); }
+      openContainerPicker(input); return;
+    }
     const choice = pickEvent.target.closest("[data-container-name]"); if (!choice) return;
-    const name = choice.dataset.containerName, port = choice.dataset.containerPort || "80";
-    // Docker's embedded DNS resolves the container name on a shared network, so use the
-    // name rather than an IP address, which changes whenever the container restarts.
-    input.value = input.type === "url" ? `http://${name}:${port}` : `${name}:${port}`;
+    const host = choice.dataset.containerIp || choice.dataset.containerName, port = choice.dataset.containerPort || "80";
+    // On a custom network Docker's embedded DNS resolves the container name, so the name is used rather than an
+    // IP address (which changes whenever the container restarts). Docker's default network has no name lookup.
+    input.value = input.type === "url" ? `http://${host}:${port}` : `${host}:${port}`;
     input.dispatchEvent(new Event("input", { bubbles: true }));
     dialog.close();
-    toast(`Target set to ${name}:${port}.`);
+    toast(`Target set to ${host}:${port}.`);
   });
+}
+document.addEventListener("click", event => {
+  const trigger = event.target.closest(".container-picker-trigger"); if (!trigger) return;
+  event.preventDefault();
+  const input = trigger.closest(".target-with-picker")?.querySelector("input"); if (!input) return;
+  openContainerPicker(input);
 });
 
 
@@ -748,7 +807,6 @@ function renderSystemPanel() {
       // things it affects rather than as its own tab or folded into the icon picker.
       '<div class="dashboard-panel"><div class="panel-heading"><div><p class="eyebrow">Storage</p><h2>Icon library storage</h2></div></div><p class="muted panel-intro">Controls how much of the icon search catalog (dashboard-icons, selfh.st, Lucide) is kept on disk. Changing this takes effect on the next scheduled sync — icons already assigned to a route are never affected or removed by this setting.</p><div id="system-icon-library" class="option-list"></div><p id="system-icon-library-status" class="muted icon-library-status"></p></div>',
       '<div class="dashboard-panel"><div class="panel-heading"><div><p class="eyebrow">Storage</p><h2>Disk usage</h2></div></div><div id="system-storage" class="health-grid"></div></div>',
-      '<div class="dashboard-panel collapsible" id="backup-storage-panel" data-collapsed="false"><div class="panel-heading"><div><p class="eyebrow">Storage</p><h2>Backup storage cleanup</h2></div><button type="button" class="panel-collapse-toggle" id="backup-storage-collapse" aria-expanded="true" aria-label="Collapse Backup storage cleanup">&#8964;</button></div><p class="muted panel-intro">Safety snapshots created automatically before log pruning or an icon-library migration. These are not restorable backups -- use this list only to review and clear them out.</p><div class="list-toolbar backup-storage-toolbar"><div class="list-toolbar-start"><select id="backup-storage-type" aria-label="Filter by type"><option value="">All types</option><option value="log-prune-snapshot">Log-pruning snapshots</option><option value="icon-migration-snapshot">Icon-migration snapshots</option><option value="unrecognized">Unrecognized files</option></select></div></div><div id="backup-storage-list" class="backup-storage-list"><table><thead><tr><th>File</th><th>Type</th><th>Size</th><th>Created</th><th></th></tr></thead><tbody id="backup-storage-rows"><tr><td colspan="5" class="quiet-state">Loading…</td></tr></tbody></table></div></div>',
       '<div class="dashboard-panel"><div class="panel-heading"><div><p class="eyebrow">Build</p><h2>Version</h2></div></div><div id="system-version" class="muted"></div></div>',
       '<div class="dashboard-panel"><div class="panel-heading"><div><p class="eyebrow">Gateway</p><h2>Sync & control</h2></div></div><p id="system-sync-status" class="muted"></p><p class="muted">Reloading re-applies the current configuration to Caddy with no downtime. Restarting stops and restarts the whole application \u2014 only available when a restart policy is set on the container.</p><div class="action-row"><button type="button" id="system-resync" class="button secondary">Resync now</button><button type="button" id="system-reload" class="button secondary">Reload gateway config</button><button type="button" id="system-restart" class="button secondary danger-text" disabled>Restart application</button></div><p id="system-restart-status" class="muted"></p></div>',
     ].join("");
@@ -790,37 +848,43 @@ function renderSystemPanel() {
     // refetches sites/proxies/certificates/etc.), so it stays cheap even on a fast interval.
     // Stops itself from doing any work (skips the fetch) once the tab isn't in view, mirroring
     // the guard the Dashboard's own health timer already uses for the same reason.
-    // Backup storage cleanup panel -- collapsible toggle, type filter, and the load/render
-    // function for the untracked (non-.sgbackup) files sitting in the backup directory. Loads
-    // once on panel creation, then on a 30-minute passive poll (this data changes rarely) plus
-    // whenever the panel becomes visible again, since navigating back is the closest available
-    // signal to "something may have changed" without a dedicated job-completion event.
-    panel.querySelector("#backup-storage-collapse").addEventListener("click", () => {
-      const backupPanel = panel.querySelector("#backup-storage-panel");
-      const collapsed = backupPanel.dataset.collapsed !== "true";
-      backupPanel.dataset.collapsed = String(collapsed);
-      panel.querySelector("#backup-storage-collapse").setAttribute("aria-expanded", String(!collapsed));
-    });
-    panel.querySelector("#backup-storage-type").addEventListener("change", () => loadBackupStorage());
-    panel.querySelector("#backup-storage-rows").addEventListener("click", async event => {
-      const button = event.target.closest("[data-backup-storage-action]"); if (!button) return;
-      const filename = button.closest("[data-filename]")?.dataset.filename; if (!filename) return;
-      if (button.dataset.backupStorageAction === "download") { window.location.href = `/api/backups/untracked/${encodeURIComponent(filename)}/download`; return; }
-      if (button.dataset.backupStorageAction === "delete") {
-        const size = button.closest("tr")?.dataset.size || "";
-        if (!await themedConfirm("Delete this file?", `This permanently removes ${filename}${size ? ` (${size})` : ""} from disk. This cannot be undone.`, "Delete file")) return;
-        try { await api(`/api/backups/untracked/${encodeURIComponent(filename)}`, { method: "DELETE" }); toast("File deleted."); await loadBackupStorage(); }
-        catch (error) { toast(error.message, "error"); }
-      }
-    });
-    loadBackupStorage();
-    if (!state.backupStorageTimer) state.backupStorageTimer = setInterval(() => {
-      const systemPanel = document.querySelector('[data-admin-panel="system"]');
-      if (state.view !== "administration" || !systemPanel || systemPanel.classList.contains("hidden")) return;
-      loadBackupStorage();
-    }, 1800000);
   }
   renderSystemStatus(panel);
+}
+// Backup storage cleanup lives on Administration > Backup & restore (moved from System in v0.18.5)
+// so everything kept in the backup folder is managed in one place.
+function renderBackupStorage() {
+  const panel = document.querySelector('[data-admin-panel="backups"]'); if (!panel || state.user?.role !== "administrator") return;
+  if (panel.querySelector("#backup-storage-panel")) return;
+  const section = document.createElement("div");
+  section.className = "dashboard-panel collapsible";
+  section.id = "backup-storage-panel";
+  section.dataset.collapsed = "false";
+  section.innerHTML = '<div class="panel-heading"><div><p class="eyebrow">Storage</p><h2>Other files in the backup folder</h2></div><button type="button" class="panel-collapse-toggle" id="backup-storage-collapse" aria-expanded="true" aria-label="Collapse Other files in the backup folder">&#8964;</button></div><p class="muted panel-intro">Files Site Gateway keeps next to your backups that are not backups themselves. A safety copy of the log database is made before a manual log prune when the database is small (only the newest copy is kept), and before an icon-library migration. These cannot be restored from this page -- review them here and delete any you no longer need.</p><div class="list-toolbar backup-storage-toolbar"><div class="list-toolbar-start"><select id="backup-storage-type" aria-label="Filter by type"><option value="">All types</option><option value="log-prune-snapshot">Log-pruning snapshots</option><option value="icon-migration-snapshot">Icon-migration snapshots</option><option value="unrecognized">Unrecognized files</option></select></div></div><div class="table-wrap performance-table-wrap event-table-wrap backup-storage-list"><table class="performance-table event-table backup-storage-table"><thead><tr><th>File</th><th>Type</th><th>Size</th><th>Created</th><th></th></tr></thead><tbody id="backup-storage-rows"><tr><td colspan="5" class="quiet-state">Loading…</td></tr></tbody></table></div>';
+  panel.append(section);
+  section.querySelector("#backup-storage-collapse").addEventListener("click", () => {
+    const collapsed = section.dataset.collapsed !== "true";
+    section.dataset.collapsed = String(collapsed);
+    section.querySelector("#backup-storage-collapse").setAttribute("aria-expanded", String(!collapsed));
+  });
+  section.querySelector("#backup-storage-type").addEventListener("change", () => loadBackupStorage());
+  section.querySelector("#backup-storage-rows").addEventListener("click", async event => {
+    const button = event.target.closest("[data-backup-storage-action]"); if (!button) return;
+    const filename = button.closest("[data-filename]")?.dataset.filename; if (!filename) return;
+    if (button.dataset.backupStorageAction === "download") { window.location.href = `/api/backups/untracked/${encodeURIComponent(filename)}/download`; return; }
+    if (button.dataset.backupStorageAction === "delete") {
+      const size = button.closest("tr")?.dataset.size || "";
+      if (!await themedConfirm("Delete this file?", `This permanently removes ${filename}${size ? ` (${size})` : ""} from disk. This cannot be undone.`, "Delete file")) return;
+      try { await api(`/api/backups/untracked/${encodeURIComponent(filename)}`, { method: "DELETE" }); toast("File deleted."); await loadBackupStorage(); }
+      catch (error) { toast(error.message, "error"); }
+    }
+  });
+  loadBackupStorage();
+  if (!state.backupStorageTimer) state.backupStorageTimer = setInterval(() => {
+    const backupsPanel = document.querySelector('[data-admin-panel="backups"]');
+    if (state.view !== "administration" || !backupsPanel || backupsPanel.classList.contains("hidden")) return;
+    loadBackupStorage();
+  }, 1800000);
 }
 async function loadBackupStorage() {
   const rows = document.querySelector("#backup-storage-rows"); if (!rows) return;
@@ -830,7 +894,7 @@ async function loadBackupStorage() {
     const visible = typeFilter ? files.filter(file => file.type === typeFilter) : files;
     if (!files.length) { rows.innerHTML = '<tr><td colspan="5" class="quiet-state">No untracked files.</td></tr>'; return; }
     if (!visible.length) { rows.innerHTML = '<tr><td colspan="5" class="quiet-state">No matches.</td></tr>'; return; }
-    rows.innerHTML = visible.map(file => `<tr data-filename="${extendedEscape(file.filename)}" data-size="${extendedEscape(formatBytes(file.size))}"><td>${extendedEscape(file.filename)}</td><td>${extendedEscape(file.label)}</td><td>${extendedEscape(formatBytes(file.size))}</td><td>${extendedEscape(formatTime(file.createdAt))}</td><td class="backup-storage-row-actions"><button type="button" class="button secondary" data-backup-storage-action="download">Download</button><button type="button" class="button secondary danger-text" data-backup-storage-action="delete">Delete</button></td></tr>`).join("");
+    rows.innerHTML = visible.map(file => `<tr data-filename="${extendedEscape(file.filename)}" data-size="${extendedEscape(formatBytes(file.size))}"><td>${extendedEscape(file.filename)}</td><td>${extendedEscape(file.label)}</td><td>${extendedEscape(formatBytes(file.size))}</td><td>${extendedEscape(formatTime(file.createdAt))}</td><td><div class="row-actions"><button type="button" class="button secondary" data-backup-storage-action="download">Download</button><button type="button" class="button secondary danger-text" data-backup-storage-action="delete">Delete</button></div></td></tr>`).join("");
   } catch (error) { rows.innerHTML = `<tr><td colspan="5" class="quiet-state">${extendedEscape(error.message)}</td></tr>`; }
 }
 // Updates just the Version panel's Uptime figure from a fresh /api/system/health payload --
@@ -970,6 +1034,7 @@ window.renderExtendedViews = function () {
   renderSystemPanel();
   renderDockerPanel();
   decorateContainerPickers();
+  renderBackupStorage();
   renderBackupHistory();
   normalizeAdminTabOrder();
   hideRestrictedControls();

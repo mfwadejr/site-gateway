@@ -399,33 +399,61 @@ function detectDockerSocket() {
   try { if (!fs.existsSync(DOCKER_SOCKET_PATH)) return false; fs.accessSync(DOCKER_SOCKET_PATH, fs.constants.R_OK); return true; }
   catch { return false; }
 }
-function dockerRequest(requestPath) {
+function dockerRequest(requestPath, { method = "GET", body = null } = {}) {
   return new Promise((resolve, reject) => {
-    const request = http.request({ socketPath: DOCKER_SOCKET_PATH, path: requestPath, method: "GET", timeout: 5000 }, response => {
+    const payload = body ? JSON.stringify(body) : null;
+    const headers = payload ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) } : {};
+    const request = http.request({ socketPath: DOCKER_SOCKET_PATH, path: requestPath, method, headers, timeout: 5000 }, response => {
       let data = "";
       response.on("data", chunk => { data += chunk; });
       response.on("end", () => {
-        if (response.statusCode >= 400) return reject(Object.assign(new Error(`Docker replied with status ${response.statusCode}.`), { status: 502 }));
+        if (response.statusCode >= 400) {
+          let detail = ""; try { detail = JSON.parse(data || "{}").message || ""; } catch { /* Not JSON. */ }
+          return reject(Object.assign(new Error(detail ? `Docker said: ${detail}` : `Docker replied with status ${response.statusCode}.`), { status: response.statusCode === 404 ? 404 : 502 }));
+        }
         try { resolve(JSON.parse(data || "null")); } catch (error) { reject(new Error(`Could not read Docker's response: ${error.message}`)); }
       });
     });
     request.on("error", error => reject(Object.assign(new Error(`Could not reach the Docker socket: ${error.message}`), { status: 502 })));
     request.on("timeout", () => request.destroy(new Error("The Docker socket did not respond in time.")));
+    if (payload) request.write(payload);
     request.end();
   });
 }
-// Lists running containers, annotated with whether they share a Docker network with Site
-// Gateway's own container. Unreachable containers are returned too (flagged, with a reason)
-// so the picker can dim them rather than hide them.
-async function dockerContainerOptions() {
+
+// Site Gateway's own container, as Docker reports it (null when it cannot be identified).
+async function dockerOwnContainer() {
   const ownId = String(process.env.HOSTNAME || "").trim();
-  const own = ownId ? await dockerRequest(`/containers/${encodeURIComponent(ownId)}/json`).catch(() => null) : null;
+  return ownId ? await dockerRequest(`/containers/${encodeURIComponent(ownId)}/json`).catch(() => null) : null;
+}
+// "bridge" is Docker's default network: containers on it cannot look each other up by name, only by IP.
+// "host" and "none" cannot be joined.
+const DOCKER_UNJOINABLE_NETWORKS = new Set(["host", "none"]);
+const DOCKER_NETWORK_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+
+// Lists running containers, annotated with whether Site Gateway can reach them: it can when they share
+// a Docker network. Containers it cannot reach are returned too (flagged, with a plain-language reason
+// and the networks it could join) so the picker can offer to connect them rather than hide them.
+async function dockerContainerOptions() {
+  const own = await dockerOwnContainer();
   const ownNetworks = new Set(Object.keys(own?.NetworkSettings?.Networks || {}));
   const running = await dockerRequest(`/containers/json?filters=${encodeURIComponent(JSON.stringify({ status: ["running"] }))}`) || [];
   return running.filter(container => !own?.Id || container.Id !== own.Id).map(container => {
-    const networks = Object.keys(container.NetworkSettings?.Networks || {});
+    const networkMap = container.NetworkSettings?.Networks || {};
+    const networks = Object.keys(networkMap);
     const shared = networks.filter(name => ownNetworks.has(name));
+    const byName = shared.filter(name => name !== "bridge");
     const reachable = ownNetworks.size > 0 && shared.length > 0;
+    const joinable = networks.filter(name => !ownNetworks.has(name) && !DOCKER_UNJOINABLE_NETWORKS.has(name));
+    // On Docker's default network a name cannot be looked up, so the IP address is used instead.
+    const useIp = reachable && byName.length === 0;
+    const ip = useIp ? networkMap.bridge?.IPAddress || "" : "";
+    let reason = null;
+    if (!reachable) {
+      reason = !ownNetworks.size ? "Site Gateway could not identify its own container, so shared networks are unknown."
+        : networks.includes("host") && networks.length === 1 ? "This container uses the host network. Use the host's address and the container's port instead."
+        : "Site Gateway and this container are on different Docker networks, like two rooms with a closed door.";
+    }
     return {
       id: String(container.Id || "").slice(0, 12),
       name: (container.Names || []).map(value => String(value).replace(/^\//, "")).filter(Boolean)[0] || String(container.Id || "").slice(0, 12),
@@ -433,11 +461,72 @@ async function dockerContainerOptions() {
       state: container.State || "running",
       networks,
       sharedNetworks: shared,
+      via: byName[0] || (shared.includes("bridge") ? "bridge" : null),
+      useIp: useIp && Boolean(ip),
+      ip,
+      joinableNetworks: joinable,
       ports: [...new Set((container.Ports || []).map(port => Number(port.PrivatePort)).filter(Boolean))].sort((a, b) => a - b),
       reachable,
-      reason: reachable ? null : ownNetworks.size ? "Not on a Docker network shared with Site Gateway." : "Site Gateway could not identify its own container, so shared networks are unknown."
+      reason
     };
   });
+}
+
+// Networks Site Gateway has joined at the user's request are saved in settings and rejoined on every start, so they
+// survive restarts and the container being recreated (for example by an image update).
+function dockerJoinSettings() {
+  const docker = settings.dockerIntegration || {};
+  return { allowed: docker.allowNetworkJoin === true && dockerSocketMounted, joined: Array.isArray(docker.joinedNetworks) ? docker.joinedNetworks.filter(name => DOCKER_NETWORK_NAME.test(String(name))) : [] };
+}
+let dockerNetworkIssues = []; // networks that could not be rejoined, shown in Needs attention
+async function dockerConnectNetwork(name) {
+  if (!DOCKER_NETWORK_NAME.test(name) || DOCKER_UNJOINABLE_NETWORKS.has(name)) throw Object.assign(new Error("That network cannot be joined."), { status: 400 });
+  const own = await dockerOwnContainer();
+  if (!own?.Id) throw Object.assign(new Error("Site Gateway could not identify its own container."), { status: 409 });
+  if (Object.keys(own.NetworkSettings?.Networks || {}).includes(name)) return { alreadyConnected: true };
+  await dockerRequest(`/networks/${encodeURIComponent(name)}/connect`, { method: "POST", body: { Container: own.Id } });
+  return { alreadyConnected: false };
+}
+async function rejoinDockerNetworks() {
+  const { allowed, joined } = dockerJoinSettings();
+  if (!allowed || !joined.length) { dockerNetworkIssues = []; return; }
+  const issues = [];
+  for (const name of joined) {
+    try { const result = await dockerConnectNetwork(name); if (!result.alreadyConnected) recordActivity(`Rejoined Docker network ${name}.`); }
+    catch (error) { issues.push({ network: name, message: error.message }); }
+  }
+  dockerNetworkIssues = issues;
+}
+// Saved container targets: warn when a target names a running container Site Gateway can no longer reach.
+let dockerTargetCache = { at: 0, containers: [], subnets: [] };
+async function dockerTargetProblems() {
+  if (!dockerSocketMounted || settings.dockerIntegration?.enabled !== true) return [];
+  if (Date.now() - dockerTargetCache.at > 15000) {
+    try {
+      const [containers, networks] = await Promise.all([dockerContainerOptions(), dockerRequest("/networks").catch(() => [])]);
+      const subnets = (networks || []).flatMap(network => (network.IPAM?.Config || []).map(config => config.Subnet).filter(Boolean)).filter(subnet => IP_RANGE_PATTERN.test(subnet));
+      dockerTargetCache = { at: Date.now(), containers, subnets };
+    } catch { return []; }
+  }
+  const { containers, subnets } = dockerTargetCache, problems = [];
+  const runningIps = new Set(containers.flatMap(container => [container.ip].filter(Boolean)));
+  for (const proxy of proxies.filter(item => item.enabled && item.target)) {
+    let host = "";
+    try { host = new URL(String(proxy.target)).hostname; } catch { host = String(proxy.target).split(":")[0]; }
+    const match = containers.find(container => container.name === host);
+    if (match && !match.reachable) { problems.push({ proxy, container: match }); continue; }
+    // A target that is an address inside one of Docker's own networks, with nothing running there any more.
+    if (!match && /^\d{1,3}(\.\d{1,3}){3}$/.test(host) && subnets.length && ipMatchesRanges(host, subnets) && !runningIps.has(host)) {
+      const allIps = await dockerAllContainerIps();
+      if (!allIps.has(host)) problems.push({ proxy, staleIp: host });
+    }
+  }
+  return problems;
+}
+// Every address any running container has on any network (used to tell a stale saved address from a live one).
+async function dockerAllContainerIps() {
+  const running = await dockerRequest(`/containers/json?filters=${encodeURIComponent(JSON.stringify({ status: ["running"] }))}`).catch(() => []) || [];
+  return new Set(running.flatMap(container => Object.values(container.NetworkSettings?.Networks || {}).map(network => network.IPAddress).filter(Boolean)));
 }
 
 const saveSites = async () => storage.saveCollection("sites", sites);
@@ -1151,6 +1240,14 @@ function diagnoseReadiness({ dns: dnsResult, ports, tlsLive, upstream, kind }) {
   return null;
 }
 
+// Plain-language reading of a DNS lookup error code, shown in the certificate details and Needs attention.
+function dnsErrorHint(code) {
+  const value = String(code || "").toUpperCase();
+  if (value === "ENOTFOUND" || value === "ENODATA") return "No DNS record was found for this name. Add an A record (or CNAME) at your DNS provider that points to this gateway's public address.";
+  if (value === "ETIMEOUT" || value === "ESERVFAIL" || value === "ECONNREFUSED" || value === "EAI_AGAIN") return "The DNS server did not answer. This is often temporary; check this container can reach the internet and its DNS server, then recheck.";
+  return "The name could not be looked up. Check the record at your DNS provider, then recheck.";
+}
+let lastDnsProblems = null; // null until the first readiness check has run
 async function domainReadiness(precomputedCertificates) {
   // Disabled routes are kept here (not filtered out) so the Certificates page can show an
   // explicit "Route disabled" state instead of the row silently losing its DNS/TLS/Upstream
@@ -1170,8 +1267,9 @@ async function domainReadiness(precomputedCertificates) {
     const tlsField = item.tls === "http" ? { status: "not-configured", healthy: null, error: null } : { status: certificate?.status || "pending", healthy: tlsLive?.healthy ?? null, error: tlsLive?.error ?? null };
     const readiness = { id: item.id, domain: item.domain, name: item.name, kind: item.kind, enabled: true, dns: dnsResult, ports, tls: tlsField, upstream, checkedAt: new Date().toISOString() };
     readiness.diagnosis = diagnoseReadiness({ dns: dnsResult, ports, tlsLive, upstream, kind: item.kind });
+    if (!dnsResult.healthy) dnsResult.hint = dnsErrorHint(dnsError);
     return readiness;
-  }));
+  })).then(results => { lastDnsProblems = results.filter(item => item.enabled && item.dns && !item.dns.healthy).map(item => ({ domain: item.domain, error: item.dns.error, hint: item.dns.hint })); return results; });
 }
 
 
@@ -1641,6 +1739,11 @@ async function dashboardSnapshot(precomputedCertificates) {
     const databaseBytes = storage?.databaseFileBytes?.().file || 0;
     if (!settings.logsRetention?.pruningEnabled && databaseBytes > 250 * 1024 * 1024) attention.push({ kind: "storage", name: "Log history", message: `The database has grown to ${Math.round(databaseBytes / 1048576)} MB and log pruning is off. Turn it on under Administration → Logs & Retention.`, target: "administration/retention", severity: "warning" });
   } catch { /* Size check is best effort. */ }
+  for (const problem of lastDnsProblems || []) attention.push({ kind: "dns", target: "certificates", name: problem.domain, message: `DNS check failed${problem.error ? ` (${problem.error})` : ""}. ${problem.hint || ""}`.trim(), severity: "warning" });
+  for (const issue of dockerNetworkIssues) attention.push({ kind: "docker", target: "administration/system", name: `Docker network ${issue.network}`, message: `Site Gateway could not rejoin this network: ${issue.message}`, severity: "warning" });
+  for (const problem of await dockerTargetProblems()) attention.push(problem.container
+    ? { kind: "docker", target: "proxies", name: problem.proxy.name, message: `${problem.container.name} is on a different Docker network from Site Gateway${problem.container.networks.length ? ` (it is on ${problem.container.networks.join(", ")})` : ""}. Open the container picker to connect them.`, severity: "critical" }
+    : { kind: "docker", target: "proxies", name: problem.proxy.name, message: `Nothing is running at ${problem.staleIp} any more. A container's address changes when it restarts on Docker's default network. Pick the container again, or put it on a custom network.`, severity: "warning" });
   if (configDrift.drift) attention.push({ kind: "drift", name: "Configuration drift", message: "Caddy\u2019s live configuration no longer matches the saved configuration.", target: "administration/defaults", severity: "warning" });
   const disk = await fsp.statfs(dataDir).catch(() => null);
   // See refreshDatabaseIntegrityCache() above -- this used to be a live storage.integrity() call on every fetch.
@@ -2315,7 +2418,7 @@ app.post("/api/account/mfa/recovery-codes", async (req, res, next) => {
 });
 
 // --- Config, Users, Audit log, Groups, Access List <-> Group assignment --------------------------------------
-app.get("/api/config", (req, res) => res.json({ version: appVersion, minPort, maxPort, adminPort, storage: { engine: "sqlite", databasePath: storage.databasePath, instanceId: LOCAL_INSTANCE_ID, backupsPath: backupsDir, certificatesPath: certificatesRoot }, gateway: { enabled: true, error: gatewayError }, backup: { encryptionAvailable: Boolean(scheduledBackupPassword) }, docker: { socketMounted: dockerSocketMounted, enabled: dockerSocketMounted && settings.dockerIntegration?.enabled === true }, iconLibraryReviewed: Boolean(settings.iconLibrary?.reviewed) }));
+app.get("/api/config", (req, res) => res.json({ version: appVersion, minPort, maxPort, adminPort, storage: { engine: "sqlite", databasePath: storage.databasePath, instanceId: LOCAL_INSTANCE_ID, backupsPath: backupsDir, certificatesPath: certificatesRoot }, gateway: { enabled: true, error: gatewayError }, backup: { encryptionAvailable: Boolean(scheduledBackupPassword) }, docker: { socketMounted: dockerSocketMounted, enabled: dockerSocketMounted && settings.dockerIntegration?.enabled === true, allowNetworkJoin: dockerSocketMounted && settings.dockerIntegration?.allowNetworkJoin === true }, iconLibraryReviewed: Boolean(settings.iconLibrary?.reviewed) }));
 
 // --- System tab: storage usage, restart-policy check, and self-restart -----------------------------------
 // Read-only, non-destructive live resource stats (CPU/memory/disk I/O/disk usage/network/throughput) --
@@ -2575,12 +2678,61 @@ app.get("/api/support-report", async (req, res, next) => {
 
 // --- Upstream health, Logs, and Performance (request throughput/trend) endpoints --------------------------------
 // --- Docker: list running containers for the target picker -----------------------------------
+function requireDockerAdmin(req, res) {
+  if (req.user.role !== "administrator") { res.status(403).json({ error: "Administrator access is required." }); return false; }
+  if (!dockerSocketMounted) { res.status(409).json({ error: "Docker socket not detected — mount /var/run/docker.sock into this container to enable container selection." }); return false; }
+  if (settings.dockerIntegration?.enabled !== true) { res.status(409).json({ error: "Docker integration is turned off. Enable it in Administration → Gateway defaults." }); return false; }
+  return true;
+}
 app.get("/api/docker/containers", async (req, res, next) => {
   try {
-    if (req.user.role !== "administrator") return res.status(403).json({ error: "Administrator access is required." });
-    if (!dockerSocketMounted) return res.status(409).json({ error: "Docker socket not detected \u2014 mount /var/run/docker.sock into this container to enable container selection." });
-    if (settings.dockerIntegration?.enabled !== true) return res.status(409).json({ error: "Docker integration is turned off. Enable it in Administration \u2192 Gateway defaults." });
-    res.json({ checkedAt: new Date().toISOString(), containers: await dockerContainerOptions() });
+    if (!requireDockerAdmin(req, res)) return;
+    const join = dockerJoinSettings();
+    const own = await dockerOwnContainer();
+    res.json({ checkedAt: new Date().toISOString(), canJoinNetworks: join.allowed, ownName: String(own?.Name || "").replace(/^\//, "") || "Site-Gateway", containers: await dockerContainerOptions() });
+  } catch (error) { next(error); }
+});
+// Networks Site Gateway is on now, and the ones it has been asked to keep rejoining.
+app.get("/api/docker/networks", async (req, res, next) => {
+  try {
+    if (!requireDockerAdmin(req, res)) return;
+    const own = await dockerOwnContainer();
+    const join = dockerJoinSettings();
+    res.json({ allowed: join.allowed, current: Object.keys(own?.NetworkSettings?.Networks || {}), saved: join.joined, issues: dockerNetworkIssues });
+  } catch (error) { next(error); }
+});
+app.post("/api/docker/networks/connect", async (req, res, next) => {
+  try {
+    if (!requireDockerAdmin(req, res)) return;
+    if (!dockerJoinSettings().allowed) return res.status(409).json({ error: "Joining Docker networks is turned off. Turn it on in Administration → Gateway defaults first." });
+    const name = String(req.body.network || "").trim();
+    const result = await dockerConnectNetwork(name);
+    const joined = dockerJoinSettings().joined;
+    if (!joined.includes(name)) settings.dockerIntegration = { ...settings.dockerIntegration, joinedNetworks: [...joined, name] };
+    await saveSettings();
+    dockerTargetCache.at = 0;
+    recordActivity(`Site Gateway joined Docker network ${name} at ${req.user.username}'s request.`);
+    res.json({ network: name, alreadyConnected: result.alreadyConnected });
+  } catch (error) { next(error); }
+});
+app.post("/api/docker/networks/disconnect", async (req, res, next) => {
+  try {
+    if (!requireDockerAdmin(req, res)) return;
+    if (!dockerJoinSettings().allowed) return res.status(409).json({ error: "Joining Docker networks is turned off." });
+    const name = String(req.body.network || "").trim();
+    if (!DOCKER_NETWORK_NAME.test(name)) return res.status(400).json({ error: "That network name is not valid." });
+    const own = await dockerOwnContainer();
+    if (!own?.Id) return res.status(409).json({ error: "Site Gateway could not identify its own container." });
+    const current = Object.keys(own.NetworkSettings?.Networks || {});
+    if (current.includes(name)) {
+      if (current.length <= 1) return res.status(409).json({ error: "That is the only network Site Gateway is on. Removing it would cut Site Gateway off." });
+      await dockerRequest(`/networks/${encodeURIComponent(name)}/disconnect`, { method: "POST", body: { Container: own.Id } });
+    }
+    settings.dockerIntegration = { ...settings.dockerIntegration, joinedNetworks: dockerJoinSettings().joined.filter(item => item !== name) };
+    await saveSettings();
+    dockerTargetCache.at = 0;
+    recordActivity(`Site Gateway left Docker network ${name} at ${req.user.username}'s request.`);
+    res.json({ network: name });
   } catch (error) { next(error); }
 });
 
@@ -3254,7 +3406,13 @@ app.patch("/api/settings", async (req, res, next) => {
       const value = req.body.defaultSite; const mode = ["welcome","themed404","abort","redirect","custom"].includes(value.mode) ? value.mode : "themed404";
       settings.defaultSite = { mode, redirectUrl: String(value.redirectUrl || "").trim(), redirectCode: [301,302,307,308].includes(Number(value.redirectCode)) ? Number(value.redirectCode) : 302, preservePath: value.preservePath !== false, title: String(value.title || "").slice(0, 100), message: String(value.message || "").slice(0, 500), customHtml: String(value.customHtml || "").slice(0, 250000) };
     }
-    if (req.body.dockerIntegration) settings.dockerIntegration = { enabled: req.body.dockerIntegration.enabled === true && dockerSocketMounted };
+    if (req.body.dockerIntegration) {
+      const previous = settings.dockerIntegration || {};
+      const enabled = req.body.dockerIntegration.enabled === true && dockerSocketMounted;
+      settings.dockerIntegration = { ...previous, enabled, allowNetworkJoin: enabled && (req.body.dockerIntegration.allowNetworkJoin !== undefined ? req.body.dockerIntegration.allowNetworkJoin === true : previous.allowNetworkJoin === true) };
+      if (settings.dockerIntegration.allowNetworkJoin && !previous.allowNetworkJoin) recordActivity(`${req.user.username} allowed Site Gateway to join Docker networks (read/write Docker socket access).`);
+      if (!settings.dockerIntegration.allowNetworkJoin && previous.allowNetworkJoin) recordActivity(`${req.user.username} stopped Site Gateway joining Docker networks.`);
+    }
     if (req.body.iconLibrary) { const tier = ["search","cached","mirror-single","mirror-full"].includes(req.body.iconLibrary.tier) ? req.body.iconLibrary.tier : settings.iconLibrary?.tier || "cached"; settings.iconLibrary = { tier, reviewed: true }; }
     if (req.body.backups) settings.backups = { ...settings.backups, ...req.body.backups, hour: Math.min(Math.max(Number(req.body.backups.hour) || 0, 0), 23), retention: Math.min(Math.max(Number(req.body.backups.retention) || 7, 1), 100) };
     if (req.body.certificateHealth) {
@@ -3418,7 +3576,7 @@ async function listUntrackedBackupFiles() {
     try { stat = await fsp.stat(full); } catch { continue; }
     if (!stat.isFile()) continue;
     const { type, label } = classifyUntrackedBackupFile(filename);
-    files.push({ filename, size: stat.size, createdAt: stat.birthtime?.toISOString() || stat.mtime.toISOString(), type, label });
+    files.push({ filename, size: stat.size, createdAt: (stat.birthtime && stat.birthtime.getTime() > 0 ? stat.birthtime : stat.mtime).toISOString(), type, label });
   }
   files.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   return files;
@@ -3542,6 +3700,10 @@ async function checkPublicIp() {
     if (changed) recordActivity(`Public IP address changed to ${address}.`);
   } catch (error) { publicIpState = { ...publicIpState, checkedAt: new Date().toISOString(), error: error.message }; }
 }
+setTimeout(() => rejoinDockerNetworks().catch(error => console.warn("Docker network rejoin failed:", error.message)), 1000).unref();
+setInterval(() => rejoinDockerNetworks().catch(error => console.warn("Docker network rejoin failed:", error.message)), 5 * 60000).unref();
+setTimeout(() => domainReadiness().catch(error => console.warn("Initial domain readiness check failed:", error.message)), 6000).unref();
+setInterval(() => domainReadiness().catch(error => console.warn("Domain readiness check failed:", error.message)), 10 * 60000).unref();
 setTimeout(() => checkPublicIp(), 4000).unref();
 setInterval(() => checkPublicIp(), 60 * 60000).unref();
 

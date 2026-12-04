@@ -408,7 +408,7 @@ function renderCertificateDetailBody(cert, item) {
   const banner = item?.diagnosis ? `<div class="readiness-diagnosis danger-text">${escapeHtml(item.diagnosis)}</div>` : "";
   const certRows = `<div><dt>Status</dt><dd>${escapeHtml(cert.status)}</dd></div><div><dt>Valid from</dt><dd>${cert.validFrom ? escapeHtml(formatTime(cert.validFrom)) : "—"}</dd></div><div><dt>Expires</dt><dd>${cert.expiresAt ? escapeHtml(formatTime(cert.expiresAt)) : "—"}</dd></div><div><dt>Issuer</dt><dd>${escapeHtml(cert.issuer || "—")}</dd></div><div><dt>Covered domains</dt><dd>${escapeHtml((cert.coveredNames || []).join(", ") || "—")}</dd></div><div><dt>Serial number</dt><dd>${escapeHtml(cert.serialNumber || "—")}</dd></div><div><dt>SHA-256 fingerprint</dt><dd>${escapeHtml(cert.fingerprint || "—")}</dd></div><div><dt>Last detected update</dt><dd>${cert.updatedAt ? escapeHtml(formatTime(cert.updatedAt)) : "—"}</dd></div>`;
   const divider = `<p class="eyebrow readiness-divider">Domain readiness</p>`;
-  const readinessRows = item?.enabled === false ? "<div><dt>Domain readiness</dt><dd>This route is disabled, so DNS, TLS, and upstream checks are skipped.</dd></div>" : item ? `<div><dt>DNS</dt><dd>${item.dns.healthy ? `Resolved${item.dns.addresses.length ? ` · ${escapeHtml(item.dns.addresses.join(", "))}` : ""}` : `Failed${item.dns.error ? ` · ${escapeHtml(item.dns.error)}` : ""}`}</dd></div><div><dt>Gateway ports</dt><dd>HTTP 80 ${item.ports.http ? "responding" : "not responding"} · HTTPS 443 ${item.ports.https === false ? "not responding" : "responding"}</dd></div><div><dt>TLS</dt><dd>${escapeHtml(item.tls.status.replaceAll("-", " "))}${item.tls.healthy === false ? `<br><span class="danger-text">${escapeHtml(item.tls.error || "Live handshake failed")}</span>` : ""}</dd></div>${item.upstream ? `<div><dt>Upstream</dt><dd>Expected ${escapeHtml(item.upstreamExpected || "200-499")} · received ${item.upstream.httpStatus ?? "no response"}${item.upstream.responseMs != null ? ` · ${item.upstream.responseMs} ms` : ""} · ${item.upstream.attempts || 1} attempt${(item.upstream.attempts || 1) === 1 ? "" : "s"}</dd></div>${item.upstream.error ? `<div><dt>Failure detail</dt><dd class="danger-text">${escapeHtml(item.upstream.error)}</dd></div>` : ""}` : "<div><dt>Upstream</dt><dd>No upstream health check configured.</dd></div>"}<div><dt>Last checked</dt><dd>${escapeHtml(formatTime(item.checkedAt || item.upstream?.checkedAt))}</dd></div>` : "<div><dt>Domain readiness</dt><dd>No readiness data available for this domain.</dd></div>";
+  const readinessRows = item?.enabled === false ? "<div><dt>Domain readiness</dt><dd>This route is disabled, so DNS, TLS, and upstream checks are skipped.</dd></div>" : item ? `<div><dt>DNS</dt><dd>${item.dns.healthy ? `Resolved${item.dns.addresses.length ? ` · ${escapeHtml(item.dns.addresses.join(", "))}` : ""}` : `Failed${item.dns.error ? ` · ${escapeHtml(item.dns.error)}` : ""}${item.dns.hint ? `<br><span class="muted">${escapeHtml(item.dns.hint)}</span>` : ""}`}</dd></div><div><dt>Gateway ports</dt><dd>HTTP 80 ${item.ports.http ? "responding" : "not responding"} · HTTPS 443 ${item.ports.https === false ? "not responding" : "responding"}</dd></div><div><dt>TLS</dt><dd>${escapeHtml(item.tls.status.replaceAll("-", " "))}${item.tls.healthy === false ? `<br><span class="danger-text">${escapeHtml(item.tls.error || "Live handshake failed")}</span>` : ""}</dd></div>${item.upstream ? `<div><dt>Upstream</dt><dd>Expected ${escapeHtml(item.upstreamExpected || "200-499")} · received ${item.upstream.httpStatus ?? "no response"}${item.upstream.responseMs != null ? ` · ${item.upstream.responseMs} ms` : ""} · ${item.upstream.attempts || 1} attempt${(item.upstream.attempts || 1) === 1 ? "" : "s"}</dd></div>${item.upstream.error ? `<div><dt>Failure detail</dt><dd class="danger-text">${escapeHtml(item.upstream.error)}</dd></div>` : ""}` : "<div><dt>Upstream</dt><dd>No upstream health check configured.</dd></div>"}<div><dt>Last checked</dt><dd>${escapeHtml(formatTime(item.checkedAt || item.upstream?.checkedAt))}</dd></div>` : "<div><dt>Domain readiness</dt><dd>No readiness data available for this domain.</dd></div>";
   return banner + certRows + divider + readinessRows;
 }
 
@@ -468,6 +468,15 @@ function applyLogsTypeChrome(type) {
   $("#logs-filter-b-wrap").classList.toggle("hidden", Boolean(config.hideFilterB));
   if (!config.hideFilterB) { $("#logs-filter-b-wrap").firstChild.textContent = config.filterBLabel; const selected = $("#logs-filter-b").value; $("#logs-filter-b").innerHTML = config.filterBOptions; if ([...$("#logs-filter-b").options].some(option => option.value === selected)) $("#logs-filter-b").value = selected; }
   $("#logs-search").placeholder = config.searchPlaceholder;
+  // The Method filter only applies to access requests; its options are the methods actually present in the loaded entries.
+  $("#logs-method-wrap").classList.toggle("hidden", type !== "access");
+  if (type === "access") {
+    const selected = $("#logs-method").value;
+    const methods = [...new Set((state.logs?.entries || []).map(entry => entry.method).filter(Boolean))].sort((x, y) => (x === "GET" ? -1 : y === "GET" ? 1 : x.localeCompare(y)));
+    if (selected && !methods.includes(selected)) methods.push(selected);
+    $("#logs-method").innerHTML = '<option value="">All methods</option>' + methods.map(method => `<option value="${escapeHtml(method)}">${escapeHtml(method)}</option>`).join("");
+    $("#logs-method").value = selected;
+  }
 }
 // IPv4/IPv6 parsing for the Logs "Client IP" search: an address or CIDR range (192.168.1.0/24) filters by network.
 function parseIpValue(text) {
@@ -493,6 +502,8 @@ function renderLogsAccessAndGateway() {
   if (type === "access") {
     const statusClass = $("#logs-filter-b").value, host = $("#logs-filter-a").value;
     let entries = statusClass ? data.entries.filter(entry => String(entry.status || "").startsWith(statusClass)) : data.entries;
+    const methodFilter = $("#logs-method").value;
+    if (methodFilter) entries = entries.filter(entry => entry.method === methodFilter);
     if (host) entries = entries.filter(entry => entry.host === host);
     const ipMatcher = search ? ipSearchMatcher(search) : null;
     if (search) entries = entries.filter(entry => ipMatcher ? ipMatcher(entry.clientIp || entry.remoteIp) || ipMatcher(entry.remoteIp) : (entry.host || "").toLowerCase().includes(search) || (entry.uri || "").toLowerCase().includes(search) || (entry.clientIp || entry.remoteIp || "").toLowerCase().includes(search));
@@ -500,7 +511,8 @@ function renderLogsAccessAndGateway() {
     entries = sortTableRows("logs-access", entries, { time: entry => Date.parse(entry.at), host: entry => entry.host, ip: entry => ipSortKey(entry.clientIp || entry.remoteIp), status: entry => entry.status, duration: entry => entry.durationMs }); syncSortHeaders("logs-access");
     const errors = entries.filter(entry => entry.status >= 400).length, measured = entries.filter(entry => entry.durationMs != null), sortedDurations = measured.map(entry => entry.durationMs).sort((x, y) => x - y), average = sortedDurations.length ? sortedDurations[Math.floor((sortedDurations.length - 1) / 2)] : null, slowest = sortedDurations.length ? sortedDurations[Math.min(sortedDurations.length - 1, Math.floor(sortedDurations.length * 0.95))] : null;
     $("#log-summary").innerHTML = `${entries.length} request${entries.length === 1 ? "" : "s"} · ${errors} error response${errors === 1 ? "" : "s"} · ${average == null ? "no latency data" : `${average} ms median · ${slowest} ms slowest 5%`} · <span id="log-last-checked">Checked ${escapeHtml(formatTime(new Date().toISOString()))}</span>${data.bridgeNotice ? `<br><strong>Client IP note:</strong> every visitor appears as ${escapeHtml(data.bridgeNotice)}, which looks like Docker's bridge gateway rather than a real address. Run the container with host networking, or put the real address in front with Trusted proxies, so Client IP and IP-based Access Lists are reliable.` : ""}${data.directDropped ? `<br>${data.directDropped} direct-port visit${data.directDropped === 1 ? " was" : "s were"} not recorded because the write queue was full.` : ""}`;
-    $("#log-rows").innerHTML = entries.length ? entries.map(entry => `<tr><td>${escapeHtml(formatTime(entry.at))}</td><td>${escapeHtml(entry.host || "—")}${entry.via === "direct" ? '<span class="via-tag" title="Visited the site\'s direct LAN port, not through Caddy">Direct port</span>' : ""}</td><td class="ip-cell"${entry.clientIp && entry.remoteIp && entry.clientIp !== entry.remoteIp ? ` title="Delivered by ${escapeHtml(entry.remoteIp)}"` : ""}>${escapeHtml(entry.clientIp || entry.remoteIp || "—")}</td><td class="req-cell" title="${escapeHtml(`${entry.method || ""} ${entry.uri || ""}`)}"><code>${escapeHtml(entry.method || "")} ${escapeHtml(entry.uri || "")}</code></td><td><span class="http-status ${entry.status >= 500 ? "bad" : entry.status >= 400 ? "warn" : entry.status >= 300 ? "neutral" : ""}">${entry.status ?? "—"}</span>${entry.status === 403 && protectedHosts.has(entry.host) ? '<span class="via-tag blocked-tag" title="This domain has an Access List; a 403 here is normally a block">Blocked</span>' : ""}</td><td>${entry.durationMs == null ? "—" : `${entry.durationMs} ms`}</td></tr>`).join("") : '<tr><td colspan="6" class="quiet-state">No matching requests have been logged yet.</td></tr>';
+    state.shownLogEntries = entries;
+    $("#log-rows").innerHTML = entries.length ? entries.map((entry, index) => `<tr class="log-row" data-log-index="${index}" tabindex="0" role="button" aria-label="Show full request details" title="Click for full request details"><td>${escapeHtml(formatTime(entry.at))}</td><td>${escapeHtml(entry.host || "—")}${entry.via === "direct" ? '<span class="via-tag" title="Visited the site\'s direct LAN port, not through Caddy">Direct port</span>' : ""}</td><td class="ip-cell"${entry.clientIp && entry.remoteIp && entry.clientIp !== entry.remoteIp ? ` title="Delivered by ${escapeHtml(entry.remoteIp)}"` : ""}>${escapeHtml(entry.clientIp || entry.remoteIp || "—")}</td><td class="req-cell"><code>${escapeHtml(entry.method || "—")}</code></td><td><span class="http-status ${entry.status >= 500 ? "bad" : entry.status >= 400 ? "warn" : entry.status >= 300 ? "neutral" : ""}">${entry.status ?? "—"}</span>${entry.status === 403 && protectedHosts.has(entry.host) ? '<span class="via-tag blocked-tag" title="This domain has an Access List; a 403 here is normally a block">Blocked</span>' : ""}</td><td>${entry.durationMs == null ? "—" : `${entry.durationMs} ms`}</td></tr>`).join("") : '<tr><td colspan="6" class="quiet-state">No matching requests have been logged yet.</td></tr>';
   } else {
     const severity = $("#logs-filter-a").value, category = $("#logs-filter-b").value;
     // item.category now comes straight from the server's single classifyActivity() (storage.js),
@@ -1068,6 +1080,7 @@ $("#performance-rows").addEventListener("click", event => {
 });
 $("#performance-hide-unconfigured").addEventListener("change", event => { state.performanceHideUnconfigured = event.target.checked; renderPerformance(); });
 $("#logs-filter-b").addEventListener("change", renderLogs);
+$("#logs-method").addEventListener("change", renderLogs);
 let logsSearchTimer;
 $("#logs-search").addEventListener("input", () => { clearTimeout(logsSearchTimer); logsSearchTimer = setTimeout(renderLogs, 300); });
 let managementSearchTimer;
@@ -1495,4 +1508,26 @@ $("#account-mfa-recovery").addEventListener("click", async () => {
     requestAnimationFrame(() => $("#mfa-recovery-dialog").showModal());
     toast("Recovery codes regenerated. Your old codes no longer work.");
   } catch (error) { toast(error.message, "error"); }
+});
+
+// Clicking (or pressing Enter on) a row in Logs > Access requests opens the full details, since the table
+// only has room for the request method.
+function showLogDetail(entry) {
+  const dialog = document.querySelector("#log-detail-dialog") || (() => { const d = document.createElement("dialog"); d.id = "log-detail-dialog"; document.body.append(d); return d; })();
+  const row = (label, value) => `<dt>${label}</dt><dd>${value}</dd>`;
+  const via = entry.via === "direct" ? " · direct LAN port (not through Caddy)" : "";
+  const ip = entry.clientIp || entry.remoteIp || "—";
+  const delivered = entry.clientIp && entry.remoteIp && entry.clientIp !== entry.remoteIp ? ` · delivered by ${escapeHtml(entry.remoteIp)}` : "";
+  dialog.innerHTML = `<form method="dialog" class="dialog-card"><div class="dialog-heading"><div><p class="eyebrow">Access request</p><h2>${escapeHtml(entry.method || "Request")} ${entry.status ?? ""}</h2></div></div><dl class="log-detail">${row("Time", escapeHtml(formatTime(entry.at)))}${row("Domain", escapeHtml(entry.host || "—") + escapeHtml(via))}${row("Client IP", escapeHtml(ip) + delivered)}${row("Request", `<code>${escapeHtml(entry.method || "")} ${escapeHtml(entry.uri || "")}</code>`)}${row("Status", escapeHtml(String(entry.status ?? "—")))}${row("Duration", entry.durationMs == null ? "—" : `${entry.durationMs} ms`)}</dl><div class="dialog-actions"><button type="button" class="button secondary" id="log-detail-copy">Copy request</button><button value="cancel" class="button secondary">Close</button></div></form>`;
+  dialog.querySelector("#log-detail-copy").addEventListener("click", async event => { try { await navigator.clipboard.writeText(`${entry.method || ""} ${entry.uri || ""}`.trim()); event.currentTarget.textContent = "Copied"; } catch { event.currentTarget.textContent = "Copy not available"; } });
+  dialog.showModal();
+}
+document.addEventListener("click", event => {
+  const row = event.target.closest("#log-rows .log-row"); if (!row) return;
+  const entry = state.shownLogEntries?.[Number(row.dataset.logIndex)]; if (entry) showLogDetail(entry);
+});
+document.addEventListener("keydown", event => {
+  if (event.key !== "Enter") return;
+  const row = event.target.closest?.("#log-rows .log-row"); if (!row) return;
+  const entry = state.shownLogEntries?.[Number(row.dataset.logIndex)]; if (entry) showLogDetail(entry);
 });

@@ -12,7 +12,7 @@
     <img alt="Docker" src="https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white">
     <img alt="Architectures" src="https://img.shields.io/badge/platform-amd64%20%7C%20arm64-5965F2">
     <img alt="Caddy" src="https://img.shields.io/badge/powered%20by-Caddy-1F88C0">
-    <img alt="Version" src="https://img.shields.io/badge/version-0.18.4-62E6A7">
+    <img alt="Version" src="https://img.shields.io/badge/version-0.18.5-62E6A7">
   </p>
   <p>
     <a href="#why-site-gateway">Why Site Gateway</a> ·
@@ -154,7 +154,7 @@ Encryption is handled independently at each point of use, not from one shared fi
 
 Before restoring, Site Gateway checks the archive manifest, creates a complete pre-restore safety backup, then reloads and validates the resulting configuration.
 
-Site Gateway also creates its own automatic safety snapshots outside your regular backups — before a log prune, and before an icon-library migration. These aren't restorable backups and were previously invisible and undeletable. **Administration → System → Backup storage cleanup** lists them, with a type filter and per-file Download/Delete actions, so you can review and clear them out without touching the filesystem directly.
+Site Gateway also creates its own automatic safety snapshots outside your regular backups — before a manual log prune on a small database (only the newest is kept), and before an icon-library migration. These aren't restorable backups and were previously invisible and undeletable. **Administration → Backup & restore → Other files in the backup folder** lists them, with a type filter and per-file Download/Delete actions, so you can review and clear them out without touching the filesystem directly.
 
 To upgrade:
 
@@ -171,7 +171,7 @@ This recreates only the application container — your sites, certificates, and 
 - Enable two-factor authentication on administrator accounts.
 - Keep the dashboard on a trusted LAN or behind a trusted HTTPS reverse proxy/VPN — don't expose the admin dashboard directly to the internet.
 - Uploaded static JavaScript runs for visitors; only publish files you trust.
-- The container starts as root only to apply `PUID`/`PGID` ownership and grant Caddy `cap_net_bind_service`, then drops both the Node app and Caddy to the unprivileged `PUID:PGID` user. It does not require access to the Docker socket.
+- The container starts as root only to apply `PUID`/`PGID` ownership and grant Caddy `cap_net_bind_service`, then drops both the Node app and Caddy to the unprivileged `PUID:PGID` user. It does not require access to the Docker socket. If you mount it, Site Gateway only lists containers unless you turn on "Let Site Gateway join Docker networks" (Administration → System), which needs read/write use of the socket; see the in-app manual for why.
 
 ## Troubleshooting
 

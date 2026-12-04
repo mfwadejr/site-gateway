@@ -499,12 +499,12 @@ dialog{max-height:calc(100vh - 28px);overflow:auto}
 
 /* Backup storage cleanup panel */
 .list-toolbar-start .custom-select{width:auto;min-width:210px}
-.backup-storage-list{max-height:min(52vh,620px);overflow:auto;border:1px solid var(--line);border-radius:var(--radius-2xl)}
-.backup-storage-list table{width:100%;border-collapse:collapse}
-.backup-storage-list thead th{position:sticky;top:0;background:var(--panel);text-align:left;padding:var(--space-3);border-bottom:1px solid var(--line)}
-.backup-storage-list td{padding:var(--space-3);border-bottom:1px solid var(--line);vertical-align:middle}
-.backup-storage-list tr:last-child td{border-bottom:none}
-.backup-storage-row-actions{display:flex;gap:var(--space-2);justify-content:flex-end}
+.backup-storage-list{margin-top:var(--space-4)}
+table.backup-storage-table{table-layout:auto}
+table.backup-storage-table th:nth-child(n),table.backup-storage-table td:nth-child(n){width:auto;text-align:left;white-space:nowrap}
+table.backup-storage-table th:nth-child(1),table.backup-storage-table td:nth-child(1){white-space:normal;overflow-wrap:anywhere}
+table.backup-storage-table td:nth-child(5){width:1%;text-align:right}
+table.backup-storage-table .row-actions{justify-content:flex-end}
 
 /* Access Lists & Groups */
 .access-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:18px}
@@ -1146,8 +1146,26 @@ th[aria-sort=ascending] .sort-button,th[aria-sort=descending] .sort-button{color
 .progress-bar > span { display: block; height: 100%; border-radius: 999px; background: var(--green); transition: width .4s ease; }
 .progress-bar.indeterminate > span { width: 35%; animation: progress-slide 1.2s ease-in-out infinite; }
 @keyframes progress-slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
-.log-table .req-cell { width: 42%; max-width: 0; }
-.log-table .req-cell code { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-table .req-cell code { white-space: nowrap; }
+.log-row { cursor: pointer; }
+.log-row:hover td, .log-row:focus-visible td { background: var(--panel2); }
+.log-row:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.log-detail { display: grid; grid-template-columns: 110px 1fr; gap: 12px 16px; margin: var(--space-4) 0; }
+.log-detail dt { color: var(--muted); font-size: .7rem; text-transform: uppercase; letter-spacing: .06em; padding-top: 3px; }
+.log-detail dd { margin: 0; overflow-wrap: anywhere; }
 .log-table td:last-child, .log-table td:nth-last-child(2) { white-space: nowrap; }
 .http-status.neutral { color: var(--muted, #98a2b3); }
 .http-status.warn { color: var(--warning, #f5a524); }
+
+/* Docker container picker and network switch (v0.18.5) */
+.container-choice small.container-note { display: block; margin-top: 4px; color: var(--muted); }
+.container-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
+.container-actions .button { padding: var(--space-2) 10px; font-size: .7rem; }
+.copy-command { display: block; max-width: 100%; overflow-wrap: anywhere; user-select: all; padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--field-bg); font-size: var(--font-size-sm); }
+.container-choice.unreachable { opacity: 1; cursor: default; text-align: left; }
+.via-tag.ready-tag { color: var(--green); }
+.docker-join-box { margin-top: var(--space-4); }
+.docker-join-why { margin: var(--space-2) 0 var(--space-3); }
+.docker-network-row { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) 0; border-top: 1px solid var(--line); }
+.docker-network-row small { flex: 1; }
+.docker-network-row .button { padding: var(--space-2) 10px; font-size: .7rem; }
