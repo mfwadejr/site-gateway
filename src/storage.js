@@ -100,6 +100,15 @@ export async function openStorage(dataDir, backupsDir) {
     }
     db.prepare("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(2,?)").run(timestamp);
   }
+  // Migration 3 (v0.18.3): access_events gains `via` ('caddy' for requests Caddy logged, 'direct' for visits to a
+  // Hosted Site's LAN port) and `client_ip` (the real visitor address when Trusted proxies are configured).
+  // Additive: existing rows default to via='caddy' with no client_ip.
+  if (!db.prepare("SELECT 1 FROM schema_migrations WHERE version=3").get()) {
+    const columns = db.prepare("PRAGMA table_info(access_events)").all().map(column => column.name);
+    if (!columns.includes("via")) db.exec("ALTER TABLE access_events ADD COLUMN via TEXT NOT NULL DEFAULT 'caddy'");
+    if (!columns.includes("client_ip")) db.exec("ALTER TABLE access_events ADD COLUMN client_ip TEXT");
+    db.prepare("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(3,?)").run(timestamp);
+  }
 
   function transaction(work) { db.exec("BEGIN IMMEDIATE"); try { const result = work(); db.exec("COMMIT"); return result; } catch (error) { db.exec("ROLLBACK"); throw error; } }
   function loadCollection(kind, instanceId = LOCAL_INSTANCE_ID) { const table = entityTables[kind]; if (!table) throw new Error(`Unsupported collection ${kind}`); return db.prepare(`SELECT payload FROM ${table} WHERE instance_id=? ORDER BY created_at,id`).all(instanceId).map(row => JSON.parse(row.payload)); }
@@ -141,8 +150,8 @@ export async function openStorage(dataDir, backupsDir) {
   function classifyActivity(text) { return /cert|tls|https|acme/i.test(text) ? "certificate" : /health|upstream|response|fetch/i.test(text) ? "health" : /login|user|password|access|credential|security/i.test(text) ? "authentication" : /backup|restore/i.test(text) ? "backup" : /config|route|host|gateway|reload/i.test(text) ? "configuration" : "system"; }
   function recordActivity(message, status = "ok", instanceId = LOCAL_INSTANCE_ID) { const text = String(message); const category = classifyActivity(text); const result = db.prepare("INSERT INTO activity_events(instance_id,message,status,category,created_at) VALUES(?,?,?,?,?)").run(instanceId, text, status, category, now()); return result.lastInsertRowid; }
   function listActivity(limit = 100, instanceId = LOCAL_INSTANCE_ID) { return db.prepare("SELECT id,message,status,category,created_at AS at FROM activity_events WHERE instance_id=? ORDER BY id DESC LIMIT ?").all(instanceId, Math.max(1, Math.min(Number(limit) || 100, 500))); }
-  function recordAccessEvents(events, instanceId = LOCAL_INSTANCE_ID) { const insert = db.prepare("INSERT OR IGNORE INTO access_events(instance_id,at,host,method,uri,status,size,duration_ms,remote_ip,source) VALUES(?,?,?,?,?,?,?,?,?,?)"); transaction(() => { for (const event of events) insert.run(instanceId, event.at || null, event.host || null, event.method || null, event.uri || null, event.status ?? null, event.size ?? null, event.durationMs ?? null, event.remoteIp || null, event.source); }); }
-  function listAccessEvents(limit = 100, host = "", instanceId = LOCAL_INSTANCE_ID) { const rows = db.prepare("SELECT at,host,method,uri,status,size,duration_ms AS durationMs,remote_ip AS remoteIp FROM access_events WHERE instance_id=? AND (?='' OR host=?) ORDER BY id DESC LIMIT ?").all(instanceId, host, host, Math.max(1, Math.min(Number(limit) || 100, 500))); return rows; }
+  function recordAccessEvents(events, instanceId = LOCAL_INSTANCE_ID) { const insert = db.prepare("INSERT OR IGNORE INTO access_events(instance_id,at,host,method,uri,status,size,duration_ms,remote_ip,client_ip,via,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"); transaction(() => { for (const event of events) insert.run(instanceId, event.at || null, event.host || null, event.method || null, event.uri || null, event.status ?? null, event.size ?? null, event.durationMs ?? null, event.remoteIp || null, event.clientIp || null, event.via === "direct" ? "direct" : "caddy", event.source); }); }
+  function listAccessEvents(limit = 100, host = "", instanceId = LOCAL_INSTANCE_ID) { const rows = db.prepare("SELECT at,host,method,uri,status,size,duration_ms AS durationMs,remote_ip AS remoteIp,client_ip AS clientIp,via FROM access_events WHERE instance_id=? AND (?='' OR host=?) ORDER BY id DESC LIMIT ?").all(instanceId, host, host, Math.max(1, Math.min(Number(limit) || 100, 500))); return rows; }
   function performanceLiveCount(windowSeconds = 60, instanceId = LOCAL_INSTANCE_ID) { const cutoff = new Date(Date.now() - Math.max(5, Number(windowSeconds) || 60) * 1000).toISOString(); return db.prepare("SELECT COUNT(*) AS count FROM access_events WHERE instance_id=? AND at>=?").get(instanceId, cutoff).count; }
   function performanceRoutes(instanceId = LOCAL_INSTANCE_ID) {
     const hourCutoff = new Date(Date.now() - 3600000).toISOString(), dayCutoff = new Date(Date.now() - 86400000).toISOString();
