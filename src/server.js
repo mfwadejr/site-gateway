@@ -507,6 +507,7 @@ async function loadSites() {
     defaultSite: { mode: "themed404", redirectUrl: "", redirectCode: 302, preservePath: true, title: "Route not found", message: "The gateway is responding, but this address has not been configured.", customHtml: "" },
     backups: { enabled: false, frequency: "daily", hour: 2, retention: 7, type: "complete", includeLogs: false, encrypt: false, lastRunAt: null, lastStatus: null },
     certificateHealth: { warningDays: 30, criticalDays: 7, staleMinutes: 10 },
+    trustedProxies: { ranges: [], cloudflareRefreshedAt: null },
     logsRetention: { accessDays: 30, activityDays: 90, auditDays: 365, certificateDays: 365, securityDays: 365, pruningEnabled: false },
     // Governs how much of the icon search catalog (dashboard-icons, selfh.st, Lucide) is kept on
     // disk. "search" / "cached" skip the daily full-repo mirror entirely (an icon assigned to a
@@ -720,13 +721,56 @@ function caddyQuote(value) {
   return `"${String(value).replaceAll('"', '\\"').replaceAll("\n", " ")}"`;
 }
 
+// --- IP helpers (v0.18.3) ----------------------------------------------------------------------------------------
+// Matching uses node:net BlockList so IPv4, IPv6 and IPv4-mapped IPv6 behave the same everywhere (direct-port
+// logging, Trusted proxies, the Access List "test an address" check).
+const PRIVATE_RANGE_LIST = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"];
+function normalizeIp(value) {
+  let text = String(value || "").trim();
+  if (text.startsWith("[") && text.includes("]")) text = text.slice(1, text.indexOf("]"));
+  text = text.replace(/%.*$/, "");
+  if (/^::ffff:\d{1,3}(\.\d{1,3}){3}$/i.test(text)) text = text.slice(7);
+  return net.isIP(text) ? text.toLowerCase() : "";
+}
+function ipMatchesRanges(ip, ranges) {
+  const address = normalizeIp(ip); if (!address) return false;
+  const list = new net.BlockList();
+  for (const raw of ranges || []) {
+    const entry = String(raw || "").trim(); if (!entry) continue;
+    const expanded = entry.toLowerCase() === "private_ranges" ? PRIVATE_RANGE_LIST : [entry];
+    for (const item of expanded) {
+      try {
+        const [base, prefix] = item.split("/"); const family = net.isIP(base) === 6 ? "ipv6" : "ipv4"; if (!net.isIP(base)) continue;
+        if (prefix === undefined) list.addAddress(base, family); else list.addSubnet(base, Number(prefix), family);
+      } catch { /* Ignore malformed entries; validation happens when settings are saved. */ }
+    }
+  }
+  return list.check(address, net.isIP(address) === 6 ? "ipv6" : "ipv4");
+}
+const IP_RANGE_PATTERN = /^(?:private_ranges|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|[0-9a-f:]+(?:\/\d{1,3})?)$/i;
+function trustedProxyRanges() { return Array.isArray(settings.trustedProxies?.ranges) ? settings.trustedProxies.ranges : []; }
+// The real visitor address: the connecting address, unless it belongs to a trusted proxy, in which case the
+// forwarded header is honoured (rightmost entry that is not itself a trusted proxy).
+function clientIpFromRequest(req) {
+  const remote = normalizeIp(req.socket?.remoteAddress), ranges = trustedProxyRanges();
+  if (!remote || !ranges.length || !ipMatchesRanges(remote, ranges)) return remote;
+  const cloudflare = normalizeIp(req.headers["cf-connecting-ip"]); if (cloudflare) return cloudflare;
+  const chain = String(req.headers["x-forwarded-for"] || "").split(",").map(normalizeIp).filter(Boolean);
+  for (let index = chain.length - 1; index >= 0; index -= 1) if (!ipMatchesRanges(chain[index], ranges)) return chain[index];
+  return chain[0] || remote;
+}
+
 function accessDirectives(accessListId) {
   const list = accessLists.find(item => item.id === accessListId && item.enabled !== false);
   if (!list) return [];
   const output = [];
-  if (list.deniedNetworks?.length) output.push(`  @blocked-${list.id} remote_ip ${list.deniedNetworks.join(" ")}`, `  abort @blocked-${list.id}`);
+  // client_ip is the connecting address unless Trusted proxies are configured, then the real visitor address.
+  // Blocked visitors get an explicit 403 by default so the block shows up in the access log; a list can opt
+  // into the older dropped connection (abort), which Caddy may not log.
+  const block = id => list.blockResponse === "drop" ? `  abort @${id}` : `  respond @${id} "Forbidden" 403`;
+  if (list.deniedNetworks?.length) output.push(`  @blocked-${list.id} client_ip ${list.deniedNetworks.join(" ")}`, block(`blocked-${list.id}`));
   if (list.networks?.length) {
-    output.push(`  @outside-${list.id} not remote_ip ${list.networks.join(" ")}`, `  abort @outside-${list.id}`);
+    output.push(`  @outside-${list.id} not client_ip ${list.networks.join(" ")}`, block(`outside-${list.id}`));
   }
   if (list.credentials?.length || list.groups?.length) {
     output.push(`  @protected-${list.id} not path /_site-gateway/*`, `  forward_auth @protected-${list.id} 127.0.0.1:${adminPort} {`, `    uri /api/access-check?list=${list.id}`, "  }", `  handle /_site-gateway/* {`, `    reverse_proxy 127.0.0.1:${adminPort}`, "  }");
@@ -812,6 +856,8 @@ function renderCaddyfile() {
   const email = String(process.env.ACME_EMAIL || "").trim();
   const lines = ["{", "  admin localhost:2019", "  persist_config off", `  storage file_system ${managedCertificatesDir}`];
   if (email) lines.push(`  email ${email}`);
+  const proxyRanges = trustedProxyRanges().filter(value => IP_RANGE_PATTERN.test(value));
+  if (proxyRanges.length) lines.push("  servers {", `    trusted_proxies static ${proxyRanges.join(" ")}`, "    trusted_proxies_strict", "    client_ip_headers CF-Connecting-IP X-Forwarded-For", "  }");
   const logging = caddyLoggingDirectives();
   lines.push("}", "", ":80 {", ...logging);
   const defaultSite = settings.defaultSite || {};
@@ -850,6 +896,9 @@ const CADDY_DIRECTIVE_NOTES = [
   [/^\s*handle \{/, "Everything not matched above is handled here"],
   [/^\s*handle /, "Match this path prefix and forward it unchanged"],
   [/^\s*abort/, "Close the connection without replying"],
+  [/^\s*respond @(?:blocked|outside)-/, "Answer visitors outside this Access List's network rules with 403 Forbidden (recorded in the access log)"],
+  [/^\s*trusted_proxies /, "Proxies whose forwarded headers are believed (Trusted proxies setting)"],
+  [/^\s*client_ip_headers /, "Headers that carry the real visitor address when the connection comes from a trusted proxy"],
   [/^\s*respond .* 403/, "Reject requests matching the common-exploit ruleset"],
   [/^\s*forward_auth /, "Require an Access List sign-in before allowing the request"],
   [/^\s*path_regexp /, "Pattern of known exploit-probe paths"],
@@ -911,6 +960,7 @@ async function syncCaddy() {
     await execFileAsync("caddy", ["reload", "--config", caddyfilePath, "--adapter", "caddyfile"]);
     gatewayError = null;
     lastGatewayReload = new Date().toISOString();
+    await reconcileSiteListeners();
     try {
       const liveAfterReload = await caddyAdminRequest({ method: "GET", path: "/config/" });
       if (liveAfterReload.status === 200) lastKnownGoodCaddyConfig = JSON.parse(liveAfterReload.body);
@@ -1005,7 +1055,7 @@ function siteStatus(site) {
 }
 
 function publicSite(site) {
-  return { ...site, custom404Missing: Boolean(site.custom404) && !fs.existsSync(path.join(sitesDir, site.id, "404.html")), domains: normalizeDomains(site.domain, site.domains), status: siteStatus(site), url: `http://${site.host || "localhost"}:${site.port}`, upstream: upstreamHealth.get(site.id) || null };
+  return { ...site, directPortRestricted: siteHasActiveAccessList(site), custom404Missing: Boolean(site.custom404) && !fs.existsSync(path.join(sitesDir, site.id, "404.html")), domains: normalizeDomains(site.domain, site.domains), status: siteStatus(site), url: `http://${site.host || "localhost"}:${site.port}`, upstream: upstreamHealth.get(site.id) || null };
 }
 
 function publicProxy(proxy, includeAdvanced = false) {
@@ -1180,7 +1230,7 @@ async function readAccessLogs(limit = 100, host = "") {
       try {
         const raw = JSON.parse(line); const request = raw.request || {}; const requestHost = String(request.host || "").split(":")[0];
         if (host && requestHost !== host) continue;
-        entries.push({ at: raw.ts ? new Date(raw.ts * 1000).toISOString() : null, host: requestHost, method: request.method, uri: redactUri(request.uri), status: raw.status, size: raw.size, durationMs: Number.isFinite(raw.duration) ? Math.round(raw.duration * 1000) : null, remoteIp: request.remote_ip || null });
+        entries.push({ at: raw.ts ? new Date(raw.ts * 1000).toISOString() : null, host: requestHost, method: request.method, uri: redactUri(request.uri), status: raw.status, size: raw.size, durationMs: Number.isFinite(raw.duration) ? Math.round(raw.duration * 1000) : null, remoteIp: request.remote_ip || null, clientIp: request.client_ip || null });
         if (entries.length >= limit) return entries;
       } catch { /* Skip incomplete lines while Caddy writes. */ }
     }
@@ -1637,6 +1687,41 @@ async function dashboardSnapshot(precomputedCertificates) {
 
 
 // --- Hosted site process/lifecycle control --------------------------------------------------------
+// A hosted site's direct LAN port is served by this process, not Caddy. With an active Access List the port binds to
+// loopback only (the gateway's own health checks still reach it), so the list cannot be bypassed on the LAN.
+const activeServerHosts = new Map();
+function siteHasActiveAccessList(site) { return Boolean(site.accessListId) && accessLists.some(item => item.id === site.accessListId && item.enabled !== false); }
+function siteBindHost(site) { return siteHasActiveAccessList(site) ? "127.0.0.1" : "0.0.0.0"; }
+async function reconcileSiteListeners() {
+  for (const site of sites) {
+    if (!activeServers.has(site.id) || activeServerHosts.get(site.id) === siteBindHost(site)) continue;
+    try { await restartSite(site); } catch (error) { console.error(`Could not rebind ${site.name}:`, error.message); }
+  }
+}
+
+// Visits to the direct LAN port bypass Caddy, so they are recorded here: batched in memory and written to the same
+// access_events table the Caddy logs use (tagged via='direct'), so Logs, Performance and retention cover them.
+// Loopback connections are skipped: those are the gateway's own health checks, not visitors.
+const DIRECT_QUEUE_LIMIT = 5000;
+let directQueue = [], directDropped = 0, directCounter = 0;
+function recordDirectVisit(site, req, res) {
+  const remote = normalizeIp(req.socket?.remoteAddress);
+  if (!remote || ipMatchesRanges(remote, ["127.0.0.0/8", "::1/128"])) return;
+  const started = Date.now();
+  res.once("finish", () => {
+    const clientIp = clientIpFromRequest(req);
+    if (directQueue.length >= DIRECT_QUEUE_LIMIT) { directQueue.shift(); directDropped += 1; }
+    directCounter += 1;
+    directQueue.push({ at: new Date().toISOString(), host: normalizeDomain(site.domain) || `port ${site.port}`, method: req.method, uri: redactUri(req.originalUrl || req.url), status: res.statusCode, size: Number(res.getHeader("content-length")) || 0, durationMs: Date.now() - started, remoteIp: remote, clientIp: clientIp && clientIp !== remote ? clientIp : null, via: "direct", source: `direct-${site.port}-${started}-${directCounter}` });
+  });
+}
+function flushDirectVisits() {
+  if (!directQueue.length || !storage?.recordAccessEvents) return;
+  const batch = directQueue; directQueue = [];
+  try { storage.recordAccessEvents(batch); } catch (error) { console.warn("Could not record direct-port visits:", error.message); directDropped += batch.length; }
+}
+setInterval(flushDirectVisits, 1000).unref();
+
 async function startSite(site) {
   if (!site.enabled || activeServers.has(site.id)) return;
   const root = path.join(sitesDir, site.id);
@@ -1645,6 +1730,7 @@ async function startSite(site) {
   const assetPattern = new RegExp(STATIC_ASSET_PATTERN, "i");
   const app = express();
   app.disable("x-powered-by");
+  app.use((req, res, next) => { recordDirectVisit(current(), req, res); next(); });
   app.use(express.static(root, { extensions: ["html"], index: "index.html", fallthrough: true, setHeaders: (res, file) => {
     const policy = current().cachePolicy;
     if (policy === "revalidate") res.setHeader("Cache-Control", "no-cache");
@@ -1658,19 +1744,20 @@ async function startSite(site) {
     notFound();
   });
   const server = http.createServer(app);
+  const bindHost = siteBindHost(site);
   await new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(site.port, "0.0.0.0", resolve);
+    server.listen(site.port, bindHost, resolve);
   });
-  activeServers.set(site.id, server);
+  activeServers.set(site.id, server); activeServerHosts.set(site.id, bindHost);
   console.log(`Serving ${site.name} on port ${site.port}`);
 }
 
 async function stopSite(id) {
   const server = activeServers.get(id);
   if (!server) return;
-  await new Promise(resolve => server.close(resolve));
-  activeServers.delete(id);
+  await new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); });
+  activeServers.delete(id); activeServerHosts.delete(id);
 }
 
 async function restartSite(site) {
@@ -2488,7 +2575,13 @@ app.get("/api/logs", async (req, res, next) => {
     // the last 20 events since the process last started, regardless of how much real history
     // storage.listActivity() actually has in SQLite. Switched to the same real, persisted
     // history Access requests already uses, at the same 500-row ceiling.
-    res.json({ entries: storage.listAccessEvents(limit, host), hosts: [...new Set([...sites, ...proxies, ...redirects].flatMap(item => normalizeDomains(item.domain, item.domains)))].sort(), activity: storage.listActivity(500) });
+    flushDirectVisits();
+    const entries = storage.listAccessEvents(limit, host);
+    // Behind Docker's default bridge every visitor can appear as the bridge gateway (x.x.x.1). Say so, because it makes
+    // the Client IP column and IP-based Access Lists unreliable until host networking or Trusted proxies is used.
+    const seenIps = [...new Set(entries.filter(entry => entry.via !== "direct").map(entry => entry.clientIp || entry.remoteIp).filter(Boolean))];
+    const bridgeNotice = entries.length >= 5 && seenIps.length === 1 && /^172\.(1[6-9]|2\d|3[01])\.\d+\.1$/.test(seenIps[0]) ? seenIps[0] : null;
+    res.json({ entries, bridgeNotice, directDropped, trustedProxiesActive: trustedProxyRanges().length, hosts: [...new Set([...sites, ...proxies, ...redirects].flatMap(item => normalizeDomains(item.domain, item.domains)))].sort(), activity: storage.listActivity(500) });
   } catch (error) { next(error); }
 });
 app.get("/api/performance", (req, res, next) => {
@@ -2934,7 +3027,7 @@ app.post("/api/access-lists", async (req, res, next) => {
     }
     if (!networks.length && !deniedNetworks.length && !credentials.length) return res.status(400).json({ error: "Add at least one network rule or login." });
     const selectedGroups = Array.isArray(req.body.groups) ? [...new Set(req.body.groups)].filter(id => groups.some(group => group.id === id && group.enabled !== false)) : [];
-    const item = { id: `access-${crypto.randomBytes(4).toString("hex")}`, name, networks, deniedNetworks, credentials, groups: selectedGroups, enabled: true, createdAt: new Date().toISOString() };
+    const item = { id: `access-${crypto.randomBytes(4).toString("hex")}`, name, networks, deniedNetworks, credentials, groups: selectedGroups, blockResponse: req.body.blockResponse === "drop" ? "drop" : "forbidden", enabled: true, createdAt: new Date().toISOString() };
     accessLists.push(item); await syncCaddy(); await saveAccessLists(); recordActivity(`Access List “${name}” created.`);
     res.status(201).json({ ...item, credentials: credentials.map(({ username }) => ({ username })) });
   } catch (error) { next(error); }
@@ -2944,6 +3037,7 @@ app.patch("/api/access-lists/:id", async (req, res, next) => {
     const item = accessLists.find(value => value.id === req.params.id); if (!item) return res.status(404).json({ error: "Access List not found." });
     if (req.body.enabled !== undefined) item.enabled = Boolean(req.body.enabled);
     if (req.body.name) item.name = String(req.body.name).trim().slice(0, 80);
+    if (req.body.blockResponse !== undefined) item.blockResponse = req.body.blockResponse === "drop" ? "drop" : "forbidden";
     if (req.body.networks !== undefined) {
       const networks = String(req.body.networks || "").split(/[\n,]+/).map(value => value.trim()).filter(Boolean);
       if (networks.some(value => !/^(?:private_ranges|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|[0-9a-f:]+(?:\/\d{1,3})?)$/i.test(value))) return res.status(400).json({ error: "Enter IP addresses, CIDR ranges, or private_ranges, one per line." });
@@ -2962,6 +3056,28 @@ app.patch("/api/access-lists/:id", async (req, res, next) => {
     if (!(item.networks || []).length && !(item.deniedNetworks || []).length && !(item.credentials || []).length) return res.status(400).json({ error: "Keep at least one network rule or login." });
     await syncCaddy(); await saveAccessLists(); recordActivity(`Access List “${item.name}” updated.`); res.json({ ...item, credentials: (item.credentials || []).map(({ username }) => ({ username })) });
   } catch (error) { next(error); }
+});
+// "Test an address": says what an Access List's network rules would do for an address, without touching any host.
+app.post("/api/access-lists/test-ip", (req, res) => {
+  const ip = normalizeIp(req.body.ip); if (!ip) return res.status(400).json({ error: "Enter a valid IPv4 or IPv6 address." });
+  const list = req.body.id ? accessLists.find(item => item.id === req.body.id) : null; if (req.body.id && !list) return res.status(404).json({ error: "Access List not found." });
+  const split = value => String(value || "").split(/[\n,]+/).map(entry => entry.trim()).filter(Boolean);
+  const networks = list ? list.networks || [] : split(req.body.networks), denied = list ? list.deniedNetworks || [] : split(req.body.deniedNetworks);
+  if ([...networks, ...denied].some(value => !IP_RANGE_PATTERN.test(value))) return res.status(400).json({ error: "Enter valid IP addresses or CIDR ranges." });
+  const deniedHit = denied.length && ipMatchesRanges(ip, denied), allowedHit = !networks.length || ipMatchesRanges(ip, networks);
+  const hasLogins = Boolean(list ? (list.credentials?.length || list.groups?.length) : req.body.hasLogins);
+  const blocked = Boolean(deniedHit) || !allowedHit;
+  res.json({ ip, allowed: !blocked, reason: deniedHit ? "The address is in a denied network." : !allowedHit ? "The address is not in any allowed network." : "The network rules allow this address.", loginRequired: !blocked && hasLogins });
+});
+// Cloudflare's published ranges, fetched on demand (never automatically) and returned for review before saving.
+app.post("/api/settings/trusted-proxies/cloudflare", async (req, res, next) => {
+  try {
+    if (req.user.role !== "administrator") return res.status(403).json({ error: "Administrator access is required." });
+    const read = async url => { const response = await fetch(url, { signal: AbortSignal.timeout(8000) }); if (!response.ok) throw new Error(`Cloudflare returned ${response.status}.`); return (await response.text()).split(/\s+/).map(value => value.trim()).filter(Boolean); };
+    const ranges = [...await read("https://www.cloudflare.com/ips-v4"), ...await read("https://www.cloudflare.com/ips-v6")];
+    if (!ranges.length || ranges.some(value => !IP_RANGE_PATTERN.test(value))) return res.status(502).json({ error: "Cloudflare returned an unexpected list, so nothing was changed." });
+    res.json({ ranges, fetchedAt: new Date().toISOString() });
+  } catch (error) { res.status(502).json({ error: `Could not reach Cloudflare: ${error.message}` }); }
 });
 app.post("/api/access-lists/:id/assignments", async (req, res, next) => {
   try {
@@ -3121,7 +3237,17 @@ app.patch("/api/settings", async (req, res, next) => {
       const days = key => Math.min(Math.max(Number(value[key]) || 30, 7), 3650);
       settings.logsRetention = { ...settings.logsRetention, accessDays: days("accessDays"), activityDays: days("activityDays"), auditDays: days("auditDays"), certificateDays: days("certificateDays"), securityDays: days("securityDays"), pruningEnabled: value.pruningEnabled === true };
     }
-    if (req.body.defaultSite) await syncCaddy();
+    let proxiesChanged = false;
+    if (req.body.trustedProxies) {
+      const raw = req.body.trustedProxies.ranges; const ranges = (Array.isArray(raw) ? raw : String(raw || "").split(/[\s,]+/)).map(value => String(value).trim()).filter(Boolean);
+      if (ranges.length > 200) return res.status(400).json({ error: "Trusted proxies can list at most 200 addresses or ranges." });
+      if (ranges.some(value => !IP_RANGE_PATTERN.test(value))) return res.status(400).json({ error: "Trusted proxies must be IP addresses, CIDR ranges, or private_ranges, separated by spaces or new lines." });
+      const unique = [...new Set(ranges)];
+      proxiesChanged = JSON.stringify(unique) !== JSON.stringify(trustedProxyRanges());
+      settings.trustedProxies = { ranges: unique, cloudflareRefreshedAt: req.body.trustedProxies.cloudflareRefreshedAt ? String(req.body.trustedProxies.cloudflareRefreshedAt).slice(0, 40) : settings.trustedProxies?.cloudflareRefreshedAt || null };
+      if (proxiesChanged) recordActivity(`Trusted proxies updated (${unique.length} range${unique.length === 1 ? "" : "s"}).`);
+    }
+    if (req.body.defaultSite || proxiesChanged) await syncCaddy();
     await saveSettings();
     recordActivity("Administration settings updated."); res.json({ ...settings, backupDirectory: backupsDir });
   } catch (error) { next(error); }

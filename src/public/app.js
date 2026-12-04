@@ -336,7 +336,7 @@ function hostedCard(site) {
   // Any card whose upstream is genuinely unreachable (not just paused/pending) gets a pulsing red
   // border to draw the eye -- a bad upstream previously only showed as a small red line of text
   // buried inside the card, with nothing about its outline or position in the grid standing out.
-  return `<article class="site-card${upstreamState === "bad" ? " card-alert" : ""}" data-id="${site.id}" data-kind="hosted"><div class="card-top"><div class="site-icon">${iconMarkup(site, "sites")}</div>${menu}</div><h2>${escapeHtml(site.name)}</h2><p class="address">${escapeHtml(site.domain || `Port ${site.port}`)}</p>${site.domain ? `<p class="gateway-address ${site.tls !== "http" ? "secure" : ""}">${escapeHtml(publicUrl(site))}</p>` : ""}<p class="upstream-copy ${upstreamState}">${upstream}</p><div class="card-footer"><span class="status-pill"><span class="status-dot ${status === "error" ? "bad" : status}"></span>${status === "error" ? "Needs attention" : status[0].toUpperCase() + status.slice(1)}</span><div class="card-actions">${toggle}<a class="launch" href="${publicUrl(site)}" target="_blank" rel="noopener" aria-label="Open ${escapeHtml(site.name)}">↗</a></div></div></article>`;
+  return `<article class="site-card${upstreamState === "bad" ? " card-alert" : ""}" data-id="${site.id}" data-kind="hosted"><div class="card-top"><div class="site-icon">${iconMarkup(site, "sites")}</div>${menu}</div><h2>${escapeHtml(site.name)}</h2><p class="address">${escapeHtml(site.domain || `Port ${site.port}`)}</p>${site.domain ? `<p class="gateway-address ${site.tls !== "http" ? "secure" : ""}">${escapeHtml(publicUrl(site))}</p>` : ""}<p class="upstream-copy ${upstreamState}">${upstream}</p>${site.directPortRestricted ? '<p class="field-note">Direct LAN port is disabled while an Access List is assigned.</p>' : ""}<div class="card-footer"><span class="status-pill"><span class="status-dot ${status === "error" ? "bad" : status}"></span>${status === "error" ? "Needs attention" : status[0].toUpperCase() + status.slice(1)}</span><div class="card-actions">${toggle}<a class="launch" href="${publicUrl(site)}" target="_blank" rel="noopener" aria-label="Open ${escapeHtml(site.name)}">↗</a></div></div></article>`;
 }
 function proxyCard(proxy) {
   const status = proxy.status === "running" ? "running" : proxy.status === "error" ? "error" : "disabled";
@@ -451,7 +451,7 @@ $("#cert-options-menu").addEventListener("click", event => { const wrap = event.
 // function and table markup rather than one generic table, since the three shapes genuinely
 // differ (access has domain/status, gateway has severity/category, audit has user/result).
 const LOGS_TYPE_CONFIG = {
-  access: { heading: "Access requests", description: "Requests handled by configured domains. Sensitive headers are never displayed.", filterALabel: "Domain", filterBLabel: "Response status", filterBOptions: '<option value="">All responses</option><option value="2">Successful · 2xx</option><option value="3">Redirects · 3xx</option><option value="4">Client errors · 4xx</option><option value="5">Server errors · 5xx</option>', searchPlaceholder: "Search" },
+  access: { heading: "Access requests", description: "Requests handled by configured domains. Sensitive headers are never displayed.", filterALabel: "Domain", filterBLabel: "Response status", filterBOptions: '<option value="">All responses</option><option value="2">Successful · 2xx</option><option value="3">Redirects · 3xx</option><option value="4">Client errors · 4xx</option><option value="5">Server errors · 5xx</option>', searchPlaceholder: "Domain, path, IP or CIDR" },
   gateway: { heading: "Gateway events", description: "Configuration, certificate, and health events recorded by Site Gateway.", filterALabel: "Severity", filterAOptions: '<option value="">All severities</option><option value="ok">Normal</option><option value="warning">Warnings</option><option value="error">Errors</option>', filterBLabel: "Category", filterBOptions: '<option value="">All categories</option><option value="configuration">Configuration</option><option value="certificate">Certificates / TLS</option><option value="health">Upstream health</option><option value="authentication">Authentication</option><option value="backup">Backups</option><option value="system">System</option>', searchPlaceholder: "Search" },
   audit: { heading: "Audit log", description: "A history of Site Gateway configuration changes. Audit records cannot be edited or deleted.", filterALabel: "Result", filterAOptions: '<option value="">All results</option><option value="ok">Success</option><option value="error">Failed</option>', hideFilterB: true, searchPlaceholder: "Search" }
 };
@@ -469,6 +469,23 @@ function applyLogsTypeChrome(type) {
   if (!config.hideFilterB) { $("#logs-filter-b-wrap").firstChild.textContent = config.filterBLabel; const selected = $("#logs-filter-b").value; $("#logs-filter-b").innerHTML = config.filterBOptions; if ([...$("#logs-filter-b").options].some(option => option.value === selected)) $("#logs-filter-b").value = selected; }
   $("#logs-search").placeholder = config.searchPlaceholder;
 }
+// IPv4/IPv6 parsing for the Logs "Client IP" search: an address or CIDR range (192.168.1.0/24) filters by network.
+function parseIpValue(text) {
+  const value = String(text || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/^::ffff:(?=\d+\.)/, "");
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(value)) { const parts = value.split(".").map(Number); if (parts.some(part => part > 255)) return null; return { bits: 32, value: parts.reduce((total, part) => (total << 8n) + BigInt(part), 0n) }; }
+  if (!/^[0-9a-f:]+$/.test(value) || !value.includes(":") || (value.match(/::/g) || []).length > 1) return null;
+  const [head, tail] = value.split("::"), left = head ? head.split(":") : [], right = tail ? tail.split(":") : [];
+  const groups = value.includes("::") ? [...left, ...Array(8 - left.length - right.length).fill("0"), ...right] : left;
+  if (groups.length !== 8 || groups.some(group => !/^[0-9a-f]{1,4}$/.test(group))) return null;
+  return { bits: 128, value: groups.reduce((total, group) => (total << 16n) + BigInt(parseInt(group, 16)), 0n) };
+}
+function ipSearchMatcher(text) {
+  const [address, prefixText] = String(text || "").trim().split("/"), base = parseIpValue(address); if (!base) return null;
+  const prefix = prefixText === undefined ? base.bits : Number(prefixText); if (!Number.isInteger(prefix) || prefix < 0 || prefix > base.bits) return null;
+  const shift = BigInt(base.bits - prefix);
+  return ip => { const other = parseIpValue(ip); return Boolean(other) && other.bits === base.bits && (other.value >> shift) === (base.value >> shift); };
+}
+function ipSortKey(ip) { const parsed = parseIpValue(ip); return parsed ? `${parsed.bits}-${parsed.value.toString().padStart(40, "0")}` : "~"; }
 function renderLogsAccessAndGateway() {
   const data = state.logs; if (!data) return;
   const type = currentLogsType(); if (type !== "access" && type !== "gateway") return;
@@ -477,11 +494,13 @@ function renderLogsAccessAndGateway() {
     const statusClass = $("#logs-filter-b").value, host = $("#logs-filter-a").value;
     let entries = statusClass ? data.entries.filter(entry => String(entry.status || "").startsWith(statusClass)) : data.entries;
     if (host) entries = entries.filter(entry => entry.host === host);
-    if (search) entries = entries.filter(entry => (entry.host || "").toLowerCase().includes(search) || (entry.uri || "").toLowerCase().includes(search));
-    entries = sortTableRows("logs-access", entries, { time: entry => Date.parse(entry.at), host: entry => entry.host, status: entry => entry.status, duration: entry => entry.durationMs }); syncSortHeaders("logs-access");
+    const ipMatcher = search ? ipSearchMatcher(search) : null;
+    if (search) entries = entries.filter(entry => ipMatcher ? ipMatcher(entry.clientIp || entry.remoteIp) || ipMatcher(entry.remoteIp) : (entry.host || "").toLowerCase().includes(search) || (entry.uri || "").toLowerCase().includes(search) || (entry.clientIp || entry.remoteIp || "").toLowerCase().includes(search));
+    const protectedHosts = new Set([...state.sites, ...state.proxies, ...state.redirects].filter(item => item.accessListId).flatMap(item => [item.domain, ...(item.domains || [])].filter(Boolean)));
+    entries = sortTableRows("logs-access", entries, { time: entry => Date.parse(entry.at), host: entry => entry.host, ip: entry => ipSortKey(entry.clientIp || entry.remoteIp), status: entry => entry.status, duration: entry => entry.durationMs }); syncSortHeaders("logs-access");
     const errors = entries.filter(entry => entry.status >= 400).length, measured = entries.filter(entry => entry.durationMs != null), average = measured.length ? Math.round(measured.reduce((sum,entry) => sum + entry.durationMs,0) / measured.length) : null;
-    $("#log-summary").innerHTML = `${entries.length} request${entries.length === 1 ? "" : "s"} · ${errors} error response${errors === 1 ? "" : "s"} · ${average == null ? "no latency data" : `${average} ms average`} · <span id="log-last-checked">Checked ${escapeHtml(formatTime(new Date().toISOString()))}</span>`;
-    $("#log-rows").innerHTML = entries.length ? entries.map(entry => `<tr><td>${escapeHtml(formatTime(entry.at))}</td><td>${escapeHtml(entry.host || "—")}</td><td><code>${escapeHtml(entry.method || "")} ${escapeHtml(entry.uri || "")}</code></td><td><span class="http-status ${entry.status >= 500 ? "bad" : ""}">${entry.status ?? "—"}</span></td><td>${entry.durationMs == null ? "—" : `${entry.durationMs} ms`}</td></tr>`).join("") : '<tr><td colspan="5" class="quiet-state">No matching requests have been logged yet.</td></tr>';
+    $("#log-summary").innerHTML = `${entries.length} request${entries.length === 1 ? "" : "s"} · ${errors} error response${errors === 1 ? "" : "s"} · ${average == null ? "no latency data" : `${average} ms average`} · <span id="log-last-checked">Checked ${escapeHtml(formatTime(new Date().toISOString()))}</span>${data.bridgeNotice ? `<br><strong>Client IP note:</strong> every visitor appears as ${escapeHtml(data.bridgeNotice)}, which looks like Docker's bridge gateway rather than a real address. Run the container with host networking, or put the real address in front with Trusted proxies, so Client IP and IP-based Access Lists are reliable.` : ""}${data.directDropped ? `<br>${data.directDropped} direct-port visit${data.directDropped === 1 ? " was" : "s were"} not recorded because the write queue was full.` : ""}`;
+    $("#log-rows").innerHTML = entries.length ? entries.map(entry => `<tr><td>${escapeHtml(formatTime(entry.at))}</td><td>${escapeHtml(entry.host || "—")}${entry.via === "direct" ? '<span class="via-tag" title="Visited the site\'s direct LAN port, not through Caddy">Direct port</span>' : ""}</td><td class="ip-cell"${entry.clientIp && entry.remoteIp && entry.clientIp !== entry.remoteIp ? ` title="Delivered by ${escapeHtml(entry.remoteIp)}"` : ""}>${escapeHtml(entry.clientIp || entry.remoteIp || "—")}</td><td><code>${escapeHtml(entry.method || "")} ${escapeHtml(entry.uri || "")}</code></td><td><span class="http-status ${entry.status >= 500 ? "bad" : ""}">${entry.status ?? "—"}</span>${entry.status === 403 && protectedHosts.has(entry.host) ? '<span class="via-tag blocked-tag" title="This domain has an Access List; a 403 here is normally a block">Blocked</span>' : ""}</td><td>${entry.durationMs == null ? "—" : `${entry.durationMs} ms`}</td></tr>`).join("") : '<tr><td colspan="6" class="quiet-state">No matching requests have been logged yet.</td></tr>';
   } else {
     const severity = $("#logs-filter-a").value, category = $("#logs-filter-b").value;
     // item.category now comes straight from the server's single classifyActivity() (storage.js),
