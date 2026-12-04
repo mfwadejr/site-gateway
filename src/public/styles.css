@@ -1136,3 +1136,18 @@ th[aria-sort=ascending] .sort-button,th[aria-sort=descending] .sort-button{color
 .ip-cell { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85em; white-space: nowrap; }
 .via-tag { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px; font-size: .72em; border: 1px solid currentColor; opacity: .8; vertical-align: middle; }
 .blocked-tag { color: var(--warning, #d98a00); }
+
+/* v0.18.4: prune progress, compaction, log table fixes */
+.prune-progress { display: grid; gap: 12px; margin: 12px 0; }
+.prune-card { padding: 14px 16px; border: 1px solid var(--line, rgba(255,255,255,.12)); border-radius: 14px; background: rgba(255,255,255,.03); }
+.prune-card.bad { border-color: var(--danger); }
+.prune-head { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.progress-bar { height: 10px; margin: 10px 0 8px; border-radius: 999px; background: rgba(255,255,255,.08); overflow: hidden; }
+.progress-bar > span { display: block; height: 100%; border-radius: 999px; background: var(--green); transition: width .4s ease; }
+.progress-bar.indeterminate > span { width: 35%; animation: progress-slide 1.2s ease-in-out infinite; }
+@keyframes progress-slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+.log-table .req-cell { width: 42%; max-width: 0; }
+.log-table .req-cell code { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-table td:last-child, .log-table td:nth-last-child(2) { white-space: nowrap; }
+.http-status.neutral { color: var(--muted, #98a2b3); }
+.http-status.warn { color: var(--warning, #f5a524); }

@@ -621,3 +621,13 @@ Verified: `node --check` on both touched browser scripts; a live `node src/serve
 - **Docker bridge notice.** If every logged visitor appears as a Docker bridge address, Logs says the network mode is hiding real addresses and what to do.
 - Documentation: new manual article, README and ROADMAP updated.
 
+## v0.18.4
+
+- **Pruning shows real progress.** Manual pruning is now a background job: a progress bar shows "Removed X of about Y records", the percentage, elapsed time, the time left and which log type is being cleaned. It keeps running if you close or reload the page, has a Cancel button (records already removed stay removed), and Prune Now and the retention settings are disabled while it runs. The prune history entry reports the total removed.
+- **Pruning no longer makes the disk balloon.** Pruning used to be one huge database transaction and it first copied the whole database to `pre-prune-*.sqlite`; the automatic prune did that every 15 minutes. Pruning now deletes in small batches, checkpoints as it goes, takes no safety copy for the automatic run (a copy is made for a manual run only when the database is under 100 MB, and only the newest is kept), and the automatic run does nothing when there is nothing to prune. Existing `pre-prune-*` copies are cleaned up so only the newest remains.
+- **Reclaim space.** Administration → Logs & Retention shows the database size and a Reclaim space button that compacts the database file after pruning (it checks free disk space first, and the dashboard may pause briefly while it runs). New databases use incremental auto-vacuum.
+- **Pruning is on by default for new installs** (access logs 30 days). Existing installs keep their setting. If pruning is off and the database passes 250 MB, Needs attention says so.
+- **Fixed: duplicate access-log records.** The start-up import keyed Caddy log lines by position, so each restart stored the same requests again, and the periodic importer stored them once more under a different key. Both now use one key, and a one-time background cleanup removes existing duplicates in small batches.
+- **Storage breakdown adds "Other"** (upgrade snapshots, upload staging, Caddy config, default site) so the parts add up to the total, and the System panel data also carries the database size and access-log row count.
+- **Logs table fixes.** The Request text is truncated with an ellipsis (full request on hover) instead of running under the Status column. Status codes are colored by class: 2xx green, 3xx gray, 4xx orange, 5xx red. The summary shows the median and the slowest 5% instead of a mean that a few slow requests could inflate.
+

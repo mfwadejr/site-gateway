@@ -474,7 +474,7 @@ async function loadSites() {
   if (storage.snapshot) { recordActivity(`Legacy JSON migrated to SQLite. Safety backup: ${storage.snapshot.filename}.`); storage.snapshot = null; }
   sites = storage.loadCollection("sites").map(item => ({ ...item, healthEnabled: !(item.healthEnabled === false || String(item.healthEnabled).toLowerCase() === "false") }));
   proxies = storage.loadCollection("proxies").map(item => ({ ...item, healthEnabled: !(item.healthEnabled === false || String(item.healthEnabled).toLowerCase() === "false") }));
-  try { const legacyAccess = await readAccessLogs(5000); storage.recordAccessEvents(legacyAccess.map((entry, index) => ({ ...entry, source: `legacy-${entry.at || "unknown"}-${index}` }))); } catch (error) { console.warn("Could not import access logs into SQLite:", error.message); }
+  try { const legacyAccess = await readAccessLogs(5000); storage.recordAccessEvents(legacyAccess.map(entry => ({ ...entry, source: accessEventKey(entry) }))); } catch (error) { console.warn("Could not import access logs into SQLite:", error.message); }
   try {
     const storedActivity = storage.listActivity(20);
     if (storedActivity.length) recentActivity.push(...storedActivity);
@@ -508,7 +508,7 @@ async function loadSites() {
     backups: { enabled: false, frequency: "daily", hour: 2, retention: 7, type: "complete", includeLogs: false, encrypt: false, lastRunAt: null, lastStatus: null },
     certificateHealth: { warningDays: 30, criticalDays: 7, staleMinutes: 10 },
     trustedProxies: { ranges: [], cloudflareRefreshedAt: null },
-    logsRetention: { accessDays: 30, activityDays: 90, auditDays: 365, certificateDays: 365, securityDays: 365, pruningEnabled: false },
+    logsRetention: { accessDays: 30, activityDays: 90, auditDays: 365, certificateDays: 365, securityDays: 365, pruningEnabled: true },
     // Governs how much of the icon search catalog (dashboard-icons, selfh.st, Lucide) is kept on
     // disk. "search" / "cached" skip the daily full-repo mirror entirely (an icon assigned to a
     // route is still saved permanently via cacheIcon(), regardless of tier); "mirror-single" keeps
@@ -1239,11 +1239,15 @@ async function readAccessLogs(limit = 100, host = "") {
   return entries;
 }
 
+// One key for every importer, so the same Caddy log line is never stored twice (the start-up import used to key lines by their
+// position, which changed as new lines arrived, and the periodic importer then added each line again).
+function accessEventKey(entry) { return crypto.createHash("sha1").update(JSON.stringify([entry.at, entry.host, entry.method, entry.uri, entry.status, entry.size, entry.durationMs, entry.remoteIp])).digest("hex"); }
+
 async function importAccessLogsToSqlite() {
   if (!storage?.recordAccessEvents) return;
   try {
     const entries = await readAccessLogs(5000);
-    const events = entries.map(entry => ({ ...entry, source: crypto.createHash("sha1").update(JSON.stringify([entry.at, entry.host, entry.method, entry.uri, entry.status, entry.size, entry.durationMs, entry.remoteIp])).digest("hex") }));
+    const events = entries.map(entry => ({ ...entry, source: accessEventKey(entry) }));
     storage.recordAccessEvents(events);
   } catch (error) { console.warn("Could not import access logs into SQLite:", error.message); }
 }
@@ -1633,6 +1637,10 @@ async function dashboardSnapshot(precomputedCertificates) {
   for (const proxy of proxyHosts.filter(item => item.status === "error")) attention.push({ kind: "proxy", name: proxy.name, message: "Proxy route needs attention.", target: "proxies", severity: "critical" });
   for (const proxy of proxyHosts.filter(item => item.enabled && item.upstream?.status === "unhealthy")) attention.push({ kind: "upstream", name: proxy.name, message: `Upstream is unavailable${proxy.upstream.error ? ` · ${proxy.upstream.error}` : ""}.`, target: "proxies", severity: "critical" });
   for (const certificate of certificates.certificates.filter(item => ["warning", "critical", "expired", "mismatch"].includes(item.status))) attention.push({ kind: "certificate", target: "certificates", name: certificate.domain, message: certificate.status === "expired" ? "Certificate has expired." : certificate.status === "mismatch" ? "The uploaded certificate does not cover this domain." : `Certificate expires in ${certificate.daysRemaining} day${certificate.daysRemaining === 1 ? "" : "s"}.`, severity: certificate.status === "warning" ? "warning" : "critical" });
+  try {
+    const databaseBytes = storage?.databaseFileBytes?.().file || 0;
+    if (!settings.logsRetention?.pruningEnabled && databaseBytes > 250 * 1024 * 1024) attention.push({ kind: "storage", name: "Log history", message: `The database has grown to ${Math.round(databaseBytes / 1048576)} MB and log pruning is off. Turn it on under Administration → Logs & Retention.`, target: "administration/retention", severity: "warning" });
+  } catch { /* Size check is best effort. */ }
   if (configDrift.drift) attention.push({ kind: "drift", name: "Configuration drift", message: "Caddy\u2019s live configuration no longer matches the saved configuration.", target: "administration/defaults", severity: "warning" });
   const disk = await fsp.statfs(dataDir).catch(() => null);
   // See refreshDatabaseIntegrityCache() above -- this used to be a live storage.integrity() call on every fetch.
@@ -2323,12 +2331,15 @@ app.get("/api/system/storage", async (req, res, next) => {
   try {
     const breakdownDirs = { sites: sitesDir, backups: backupsDir, certificates: certificatesRoot, logs: logsDir, database: path.join(dataDir, "database"), icons: iconsDir };
     const breakdown = Object.fromEntries(await Promise.all(Object.entries(breakdownDirs).map(async ([key, dir]) => [key, await directorySize(dir)])));
+    // Everything else under the data directory (upgrade snapshots, upload staging, Caddy config, default site), so the parts always add up.
+    const total = await directorySize(dataDir); breakdown.other = Math.max(0, total - Object.values(breakdown).reduce((sum, value) => sum + value, 0));
+    const databaseDetail = storage?.databaseFileBytes ? { ...storage.databaseFileBytes(), accessEvents: storage.accessEventCount() } : null;
     let capacity = null;
     try {
       const stats = await fsp.statfs(dataDir);
       capacity = { totalBytes: stats.blocks * stats.bsize, freeBytes: stats.bfree * stats.bsize, availableBytes: stats.bavail * stats.bsize };
     } catch { /* statfs isn't available on every platform/Node build -- degrade to breakdown-only. */ }
-    res.json({ dataDir, breakdown, usedBytes: Object.values(breakdown).reduce((sum, value) => sum + value, 0), capacity });
+    res.json({ dataDir, breakdown, databaseDetail, usedBytes: Object.values(breakdown).reduce((sum, value) => sum + value, 0), capacity });
   } catch (error) { next(error); }
 });
 // Inspects this container's own restart policy via the Docker Engine API, reusing the same
@@ -3283,7 +3294,65 @@ async function cleanupOldPruneSnapshots(keep = 3) {
     for (const item of withStats.slice(keep)) await fsp.rm(path.join(backupsDir, item.name), { force: true });
   } catch (error) { console.warn("Could not clean up old pre-prune snapshots:", error.message); }
 }
-app.post("/api/logs/prune", async (req, res, next) => { try { if (req.user.role !== "administrator") return res.status(403).json({ error: "Administrator access is required." }); if (!settings.logsRetention?.pruningEnabled) return res.status(409).json({ error: "Automatic pruning is disabled. Enable it and save the retention policy first." }); const mode = req.body?.mode === "scheduled" ? "scheduled" : "manual"; const stamp = new Date().toISOString().replace(/[:.]/g, "-"); const snapshot = path.join(backupsDir, `pre-prune-${stamp}.sqlite`); storage.backupTo(snapshot); const counts = storage.pruneEvents(settings.logsRetention); settings.logsRetention = { ...settings.logsRetention, lastRunAt: new Date().toISOString(), lastRunMode: mode, lastRunCounts: counts, lastRunSnapshot: snapshot }; await saveSettings(); await cleanupOldPruneSnapshots(); recordActivity(`${mode === "scheduled" ? "Scheduled" : "Manual"} log pruning completed: ${Object.values(counts).reduce((sum, value) => sum + value, 0)} records removed.`); res.json({ counts, snapshot }); } catch (error) { next(error); } });
+// Manual and scheduled pruning share one batched, cancellable background job so the page can show real progress.
+let pruneJob = null;
+const PRUNE_BATCH_ROWS = 20000;
+function publicPruneJob() { return pruneJob ? { ...pruneJob } : { status: "idle" }; }
+async function startPruneJob(mode) {
+  if (pruneJob?.status === "running") throw Object.assign(new Error("A prune is already running."), { status: 409 });
+  if (compactJob?.status === "running") throw Object.assign(new Error("The database is being compacted. Try again when that finishes."), { status: 409 });
+  const policy = settings.logsRetention || {};
+  const counts = storage.previewPruneEvents(policy), total = Object.values(counts).reduce((sum, value) => sum + Number(value || 0), 0);
+  const job = pruneJob = { id: crypto.randomUUID(), mode, status: "running", startedAt: new Date().toISOString(), finishedAt: null, total, removed: 0, counts: {}, eligible: counts, step: null, error: null, cancelRequested: false, snapshot: null };
+  const label = mode === "scheduled" ? "Scheduled" : "Manual";
+  (async () => {
+    try {
+      // A full copy of the database is only worth taking for a small database, and never for the automatic run (it ran every 15 minutes).
+      if (mode !== "scheduled" && storage.databaseFileBytes().file < 100 * 1024 * 1024) { const snapshot = path.join(backupsDir, `pre-prune-${new Date().toISOString().replace(/[:.]/g, "-")}.sqlite`); storage.backupTo(snapshot); job.snapshot = snapshot; }
+      for (const spec of storage.pruneJobList(policy)) {
+        job.step = spec.name; let batches = 0;
+        while (!job.cancelRequested) {
+          const removed = storage.pruneBatch(spec, PRUNE_BATCH_ROWS);
+          job.counts[spec.name] = (job.counts[spec.name] || 0) + removed; job.removed += removed; batches += 1;
+          if (batches % 10 === 0) storage.checkpoint("PASSIVE");
+          await new Promise(resolve => setTimeout(resolve, 10));
+          if (removed < PRUNE_BATCH_ROWS) break;
+        }
+        if (job.cancelRequested) break;
+      }
+      job.step = null; storage.checkpoint("TRUNCATE"); storage.incrementalVacuum(50000);
+      job.status = job.cancelRequested ? "cancelled" : "done";
+      settings.logsRetention = { ...settings.logsRetention, lastRunAt: new Date().toISOString(), lastRunMode: mode, lastRunCounts: job.counts, lastRunSnapshot: job.snapshot };
+      await saveSettings(); await cleanupOldPruneSnapshots(1);
+      recordActivity(job.status === "cancelled" ? `${label} log pruning cancelled after ${job.removed} records were removed.` : `${label} log pruning completed: ${job.removed} records removed.`);
+    } catch (error) { job.status = "error"; job.error = error.message; recordActivity(`${label} log pruning failed: ${error.message}`, "error"); }
+    finally { job.finishedAt = new Date().toISOString(); }
+  })();
+  return job;
+}
+app.post("/api/logs/prune", async (req, res, next) => { try { if (req.user.role !== "administrator") return res.status(403).json({ error: "Administrator access is required." }); if (!settings.logsRetention?.pruningEnabled) return res.status(409).json({ error: "Automatic pruning is disabled. Enable it and save the retention policy first." }); res.status(202).json(await startPruneJob("manual")); } catch (error) { next(error); } });
+app.get("/api/logs/prune/status", (req, res) => { if (req.user.role !== "administrator") return res.status(403).json({ error: "Administrator access is required." }); res.json(publicPruneJob()); });
+app.post("/api/logs/prune/cancel", (req, res) => { if (req.user.role !== "administrator") return res.status(403).json({ error: "Administrator access is required." }); if (pruneJob?.status === "running") pruneJob.cancelRequested = true; res.json(publicPruneJob()); });
+
+// Database size, and full compaction ("Reclaim space"). VACUUM is synchronous, so the dashboard can pause while it runs.
+let compactJob = null;
+app.get("/api/system/database", (req, res) => { if (req.user.role !== "administrator") return res.status(403).json({ error: "Administrator access is required." }); const bytes = storage.databaseFileBytes(); res.json({ fileBytes: bytes.file, walBytes: bytes.wal, accessEvents: storage.accessEventCount(), compact: compactJob || { status: "idle" } }); });
+app.post("/api/system/database/compact", async (req, res, next) => {
+  try {
+    if (req.user.role !== "administrator") return res.status(403).json({ error: "Administrator access is required." });
+    if (compactJob?.status === "running") return res.status(409).json({ error: "The database is already being compacted." });
+    if (pruneJob?.status === "running") return res.status(409).json({ error: "A prune is running. Try again when it finishes." });
+    const before = storage.databaseFileBytes().file;
+    try { const stats = await fsp.statfs(dataDir); if (stats.bavail * stats.bsize < before * 1.1) return res.status(507).json({ error: "There is not enough free disk space to compact the database safely." }); } catch { /* statfs unavailable: continue. */ }
+    const job = compactJob = { status: "running", startedAt: new Date().toISOString(), finishedAt: null, beforeBytes: before, afterBytes: null, error: null };
+    res.status(202).json(job);
+    setTimeout(() => {
+      try { storage.compact(); job.afterBytes = storage.databaseFileBytes().file; job.status = "done"; recordActivity(`Database compacted: ${Math.round(before / 1048576)} MB to ${Math.round(job.afterBytes / 1048576)} MB.`); }
+      catch (error) { job.status = "error"; job.error = error.message; recordActivity(`Database compaction failed: ${error.message}`, "error"); }
+      finally { job.finishedAt = new Date().toISOString(); }
+    }, 200);
+  } catch (error) { next(error); }
+});
 app.get("/api/logs/prune/preview", (req, res, next) => { try { if (req.user.role !== "administrator") return res.status(403).json({ error: "Administrator access is required." }); res.json({ enabled: settings.logsRetention?.pruningEnabled === true, counts: storage.previewPruneEvents(settings.logsRetention || {}) }); } catch (error) { next(error); } });
 app.get("/api/logs/download", async (req, res, next) => { try { if (req.user.role !== "administrator") return res.status(403).json({ error: "Administrator access is required." }); const payload = { product: "Site Gateway", generatedAt: new Date().toISOString(), access: storage.listAccessEvents(500), activity: storage.listActivity(500), audit: storage.listAudit({}) }; res.setHeader("Content-Disposition", `attachment; filename="site-gateway-logs-${new Date().toISOString().slice(0, 10)}.json"`); res.json(payload); } catch (error) { next(error); } });
 app.post("/api/settings/reset-defaults", async (req, res, next) => { try { if (req.user.role !== "administrator") return res.status(403).json({ error:"Administrator access is required." }); if (String(req.body.confirmation || "") !== "RESTORE DEFAULT") return res.status(400).json({ error:"Type RESTORE DEFAULT exactly to continue." }); if (String(req.body.username || "").trim().toLowerCase() !== String(req.user.username || "").toLowerCase() || !await passwordMatches(String(req.body.password || ""), req.user.password)) return res.status(401).json({ error:"Administrator credentials were not accepted." }); settings.defaultSite = { mode:"themed404", redirectUrl:"", redirectCode:302, preservePath:true, title:"Route not found", message:"The gateway is responding, but this address has not been configured.", customHtml:"" }; settings.backups = { enabled:false, frequency:"daily", hour:2, retention:7, type:"complete", includeLogs:false, encrypt:false, lastRunAt:null, lastStatus:null }; settings.certificateHealth = { warningDays:30, criticalDays:7, staleMinutes:10 }; await saveSettings(); recordActivity("Gateway preferences restored to defaults."); res.json({ ...settings, backupDirectory:backupsDir }); } catch (error) { next(error); } });
@@ -3439,7 +3508,24 @@ async function runScheduledBackup() {
 }
 setTimeout(() => runScheduledBackup().catch(error => console.warn("Scheduled backup check failed:", error.message)), 5000).unref();
 setInterval(() => runScheduledBackup().catch(error => console.warn("Scheduled backup check failed:", error.message)), 15 * 60000).unref();
-async function runScheduledPruning() { if (!settings.logsRetention?.pruningEnabled || !storage?.pruneEvents) return; try { const stamp = new Date().toISOString().replace(/[:.]/g, "-"); const snapshot = path.join(backupsDir, `pre-prune-${stamp}.sqlite`); storage.backupTo(snapshot); const counts = storage.pruneEvents(settings.logsRetention); settings.logsRetention = { ...settings.logsRetention, lastRunAt: new Date().toISOString(), lastRunMode: "scheduled", lastRunCounts: counts, lastRunSnapshot: snapshot }; await saveSettings(); await cleanupOldPruneSnapshots(); recordActivity(`Scheduled log pruning completed: ${Object.values(counts).reduce((sum, value) => sum + value, 0)} records removed.`); } catch (error) { recordActivity(`Scheduled log pruning failed: ${error.message}`, "error"); } }
+async function runScheduledPruning() {
+  if (!settings.logsRetention?.pruningEnabled || !storage?.pruneJobList || pruneJob?.status === "running" || compactJob?.status === "running") return;
+  try { const counts = storage.previewPruneEvents(settings.logsRetention); if (!Object.values(counts).some(value => Number(value) > 0)) return; await startPruneJob("scheduled"); }
+  catch (error) { recordActivity(`Scheduled log pruning failed: ${error.message}`, "error"); }
+}
+
+// One-time cleanup of duplicate access-log rows created by the old start-up import (migration 4), in small batches in the background.
+async function dedupeAccessEventsOnce() {
+  if (!storage?.dedupeAccessEventsBatch || storage.migrationDone(4)) return;
+  try {
+    let total = 0, batches = 0;
+    for (;;) { const removed = storage.dedupeAccessEventsBatch(20000); total += removed; batches += 1; if (batches % 5 === 0) storage.checkpoint("PASSIVE"); await new Promise(resolve => setTimeout(resolve, 20)); if (removed < 20000) break; }
+    storage.checkpoint("TRUNCATE"); storage.markMigration(4);
+    if (total) recordActivity(`Removed ${total} duplicate access-log records left by earlier versions.`);
+  } catch (error) { console.warn("Could not remove duplicate access-log records:", error.message); }
+}
+setTimeout(() => dedupeAccessEventsOnce(), 60000).unref();
+setTimeout(() => cleanupOldPruneSnapshots(1), 120000).unref();
 setInterval(() => runScheduledPruning(), 15 * 60000).unref();
 setTimeout(() => importAccessLogsToSqlite().then(() => { lastAccessLogImportAt = new Date().toISOString(); }).catch(error => console.warn("Access-log import failed:", error.message)), 8000).unref();
 setInterval(() => importAccessLogsToSqlite().then(() => { lastAccessLogImportAt = new Date().toISOString(); }).catch(error => console.warn("Access-log import failed:", error.message)), 30000).unref();
