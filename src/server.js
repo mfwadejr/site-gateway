@@ -504,11 +504,15 @@ async function dockerTargetProblems() {
   if (Date.now() - dockerTargetCache.at > 15000) {
     try {
       const [containers, networks] = await Promise.all([dockerContainerOptions(), dockerRequest("/networks").catch(() => [])]);
-      const subnets = (networks || []).flatMap(network => (network.IPAM?.Config || []).map(config => config.Subnet).filter(Boolean)).filter(subnet => IP_RANGE_PATTERN.test(subnet));
-      dockerTargetCache = { at: Date.now(), containers, subnets };
+      // Only ordinary bridge networks count: macvlan/ipvlan/host networks use real LAN addresses (such as the Docker host's own),
+      // and a network's gateway address is the host itself, so neither can mean "a container's address went stale".
+      const bridges = (networks || []).filter(network => network.Driver === "bridge");
+      const subnets = bridges.flatMap(network => (network.IPAM?.Config || []).map(config => config.Subnet).filter(Boolean)).filter(subnet => IP_RANGE_PATTERN.test(subnet));
+      const gateways = new Set(bridges.flatMap(network => (network.IPAM?.Config || []).map(config => config.Gateway).filter(Boolean)));
+      dockerTargetCache = { at: Date.now(), containers, subnets, gateways };
     } catch { return []; }
   }
-  const { containers, subnets } = dockerTargetCache, problems = [];
+  const { containers, subnets, gateways } = dockerTargetCache, problems = [];
   const runningIps = new Set(containers.flatMap(container => [container.ip].filter(Boolean)));
   for (const proxy of proxies.filter(item => item.enabled && item.target)) {
     let host = "";
@@ -516,7 +520,9 @@ async function dockerTargetProblems() {
     const match = containers.find(container => container.name === host);
     if (match && !match.reachable) { problems.push({ proxy, container: match }); continue; }
     // A target that is an address inside one of Docker's own networks, with nothing running there any more.
-    if (!match && /^\d{1,3}(\.\d{1,3}){3}$/.test(host) && subnets.length && ipMatchesRanges(host, subnets) && !runningIps.has(host)) {
+    // Only when the upstream is also actually failing: a host that responds is never reported.
+    const upstreamFailing = ["unhealthy", "error"].includes(upstreamHealth.get(proxy.id)?.status);
+    if (!match && upstreamFailing && /^\d{1,3}(\.\d{1,3}){3}$/.test(host) && subnets.length && !gateways.has(host) && ipMatchesRanges(host, subnets) && !runningIps.has(host)) {
       const allIps = await dockerAllContainerIps();
       if (!allIps.has(host)) problems.push({ proxy, staleIp: host });
     }

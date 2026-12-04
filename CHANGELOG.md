@@ -642,3 +642,7 @@ Verified: `node --check` on both touched browser scripts; a live `node src/serve
 - **Backup storage cleanup moved** from System to Administration → Backup & restore, renamed **Other files in the backup folder**, with the site's table and button styling. Fixed **Created** showing Dec 31, 1969 on filesystems with no creation time (it falls back to the modified time), and corrected the intro text about when safety copies are made.
 - **Logs.** The Request column is now **Method** (GET, POST, …). Click a row, or press Enter, to open the full request with time, domain, client IP, status and duration and a Copy request button. A new **Method** filter shows one method only.
 - **DNS failures are visible.** A failed DNS check now appears in Needs attention, and the certificate details show the error code with a plain-language hint. Domain readiness is also re-checked every 10 minutes in the background.
+
+## v0.18.6
+
+- **Fixed: false "Nothing is running at …" warnings.** v0.18.5 flagged every proxy host whose target is an address inside a Docker network range with no container at it, which wrongly caught hosts pointing at the Docker host's own LAN address (for example a macvlan/br0 network) even though they respond. The warning now only considers ordinary bridge networks, ignores each network's gateway address, and only appears when the host's upstream is actually failing.
