@@ -646,3 +646,7 @@ Verified: `node --check` on both touched browser scripts; a live `node src/serve
 ## v0.18.6
 
 - **Fixed: false "Nothing is running at …" warnings.** v0.18.5 flagged every proxy host whose target is an address inside a Docker network range with no container at it, which wrongly caught hosts pointing at the Docker host's own LAN address (for example a macvlan/br0 network) even though they respond. The warning now only considers ordinary bridge networks, ignores each network's gateway address, and only appears when the host's upstream is actually failing.
+
+## v0.18.7
+
+- **Logs Method filter always lists the common methods** (GET, POST, HEAD, PUT, PATCH, DELETE, OPTIONS), plus any unusual ones (such as PROPFIND) found in the loaded requests, instead of only the methods in the current 100 requests. Choosing one that is not in the loaded set shows no matching requests.

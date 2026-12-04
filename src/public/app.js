@@ -472,7 +472,9 @@ function applyLogsTypeChrome(type) {
   $("#logs-method-wrap").classList.toggle("hidden", type !== "access");
   if (type === "access") {
     const selected = $("#logs-method").value;
-    const methods = [...new Set((state.logs?.entries || []).map(entry => entry.method).filter(Boolean))].sort((x, y) => (x === "GET" ? -1 : y === "GET" ? 1 : x.localeCompare(y)));
+    const common = ["GET", "POST", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"];
+    const unusual = [...new Set((state.logs?.entries || []).map(entry => entry.method).filter(method => method && !common.includes(method)))].sort();
+    const methods = [...common, ...unusual];
     if (selected && !methods.includes(selected)) methods.push(selected);
     $("#logs-method").innerHTML = '<option value="">All methods</option>' + methods.map(method => `<option value="${escapeHtml(method)}">${escapeHtml(method)}</option>`).join("");
     $("#logs-method").value = selected;
