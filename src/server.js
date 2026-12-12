@@ -856,26 +856,38 @@ function clientIpFromRequest(req) {
   return chain[0] || remote;
 }
 
-function accessDirectives(accessListId) {
+// The inner rules of an Access List, in the order they must run. Caddy runs directives in its own fixed order, not the
+// order written (forward_auth runs before respond/abort, and redir runs before both), so these lines are always emitted
+// inside one `route` block, which keeps them in written order.
+function accessRouteLines(accessListId) {
   const list = accessLists.find(item => item.id === accessListId && item.enabled !== false);
   if (!list) return [];
   const output = [];
+  const hasLogins = Boolean(list.credentials?.length || list.groups?.length);
+  // "any": a visitor on an allowed network skips the login; everyone else may log in. Only meaningful when the list has both.
+  const anyMode = list.satisfy === "any" && hasLogins && Boolean(list.networks?.length);
   // client_ip is the connecting address unless Trusted proxies are configured, then the real visitor address.
   // Blocked visitors get an explicit 403 by default so the block shows up in the access log; a list can opt
   // into the older dropped connection (abort), which Caddy may not log.
   const block = id => list.blockResponse === "drop" ? `  abort @${id}` : `  respond @${id} "Forbidden" 403`;
   if (list.deniedNetworks?.length) output.push(`  @blocked-${list.id} client_ip ${list.deniedNetworks.join(" ")}`, block(`blocked-${list.id}`));
-  if (list.networks?.length) {
+  if (list.networks?.length && !anyMode) {
     output.push(`  @outside-${list.id} not client_ip ${list.networks.join(" ")}`, block(`outside-${list.id}`));
   }
-  if (list.credentials?.length || list.groups?.length) {
-    output.push(`  @protected-${list.id} not path /_site-gateway/*`, `  forward_auth @protected-${list.id} 127.0.0.1:${adminPort} {`, `    uri /api/access-check?list=${list.id}`, "  }", `  handle /_site-gateway/* {`, `    reverse_proxy 127.0.0.1:${adminPort}`, "  }");
+  if (hasLogins) {
+    if (anyMode) output.push(`  @protected-${list.id} {`, "    not path /_site-gateway/*", `    not client_ip ${list.networks.join(" ")}`, "  }");
+    else output.push(`  @protected-${list.id} not path /_site-gateway/*`);
+    output.push(`  forward_auth @protected-${list.id} 127.0.0.1:${adminPort} {`, `    uri /api/access-check?list=${list.id}`, "  }", `  handle /_site-gateway/* {`, `    reverse_proxy 127.0.0.1:${adminPort}`, "  }");
   }
   return output;
 }
+function accessDirectives(accessListId) {
+  const lines = accessRouteLines(accessListId);
+  return lines.length ? ["  route {", ...lines.map(line => `  ${line}`), "  }"] : [];
+}
 
-function commonHostDirectives(item) {
-  const output = [...accessDirectives(item.accessListId)];
+function commonHostDirectives(item, { skipAccess = false } = {}) {
+  const output = skipAccess ? [] : [...accessDirectives(item.accessListId)];
   if (item.compression !== "off") output.push(item.compression === "gzip" ? "  encode gzip" : "  encode zstd gzip");
   for (const header of item.responseHeaders || []) output.push(`  header ${header.name} ${caddyQuote(header.value)}`);
   if (item.hsts && item.tls !== "http") output.push(`  header Strict-Transport-Security ${caddyQuote(`max-age=31536000${item.hstsSubdomains ? "; includeSubDomains" : ""}`)}`);
@@ -945,7 +957,10 @@ function renderProxyBlock(proxy, logging = caddyLoggingDirectives()) {
 }
 function renderRedirectBlock(redirect, logging = caddyLoggingDirectives()) {
   const target = `${redirect.target}${redirect.preservePath ? "{uri}" : ""}`;
-  return [`${caddySiteAddress(redirect)} {`, ...logging, ...commonHostDirectives(redirect), `  redir ${caddyQuote(target)} ${redirect.code || 302}`, "}"];
+  // redir runs before every access rule in Caddy's own directive order, so with an Access List the redirect goes inside the same route.
+  const accessLines = accessRouteLines(redirect.accessListId);
+  const redirectLines = accessLines.length ? ["  route {", ...accessLines.map(line => `  ${line}`), `    redir ${caddyQuote(target)} ${redirect.code || 302}`, "  }"] : [`  redir ${caddyQuote(target)} ${redirect.code || 302}`];
+  return [`${caddySiteAddress(redirect)} {`, ...logging, ...commonHostDirectives(redirect, { skipAccess: true }), ...redirectLines, "}"];
 }
 
 function renderCaddyfile() {
@@ -996,6 +1011,7 @@ const CADDY_DIRECTIVE_NOTES = [
   [/^\s*trusted_proxies /, "Proxies whose forwarded headers are believed (Trusted proxies setting)"],
   [/^\s*client_ip_headers /, "Headers that carry the real visitor address when the connection comes from a trusted proxy"],
   [/^\s*respond .* 403/, "Reject requests matching the common-exploit ruleset"],
+  [/^\s*route \{/, "Access List rules, run in the order written (Caddy would otherwise reorder them)"],
   [/^\s*forward_auth /, "Require an Access List sign-in before allowing the request"],
   [/^\s*path_regexp /, "Pattern of known exploit-probe paths"],
   [/^\s*@/, "Named matcher used by the directive below"]
@@ -3212,7 +3228,7 @@ app.post("/api/access-lists", async (req, res, next) => {
     }
     if (!networks.length && !deniedNetworks.length && !credentials.length) return res.status(400).json({ error: "Add at least one network rule or login." });
     const selectedGroups = Array.isArray(req.body.groups) ? [...new Set(req.body.groups)].filter(id => groups.some(group => group.id === id && group.enabled !== false)) : [];
-    const item = { id: `access-${crypto.randomBytes(4).toString("hex")}`, name, networks, deniedNetworks, credentials, groups: selectedGroups, blockResponse: req.body.blockResponse === "drop" ? "drop" : "forbidden", enabled: true, createdAt: new Date().toISOString() };
+    const item = { id: `access-${crypto.randomBytes(4).toString("hex")}`, name, networks, deniedNetworks, credentials, groups: selectedGroups, blockResponse: req.body.blockResponse === "drop" ? "drop" : "forbidden", satisfy: req.body.satisfy === "any" ? "any" : "all", enabled: true, createdAt: new Date().toISOString() };
     accessLists.push(item); await syncCaddy(); await saveAccessLists(); recordActivity(`Access List “${name}” created.`);
     res.status(201).json({ ...item, credentials: credentials.map(({ username }) => ({ username })) });
   } catch (error) { next(error); }
@@ -3223,6 +3239,7 @@ app.patch("/api/access-lists/:id", async (req, res, next) => {
     if (req.body.enabled !== undefined) item.enabled = Boolean(req.body.enabled);
     if (req.body.name) item.name = String(req.body.name).trim().slice(0, 80);
     if (req.body.blockResponse !== undefined) item.blockResponse = req.body.blockResponse === "drop" ? "drop" : "forbidden";
+    if (req.body.satisfy !== undefined) item.satisfy = req.body.satisfy === "any" ? "any" : "all";
     if (req.body.networks !== undefined) {
       const networks = String(req.body.networks || "").split(/[\n,]+/).map(value => value.trim()).filter(Boolean);
       if (networks.some(value => !/^(?:private_ranges|(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|[0-9a-f:]+(?:\/\d{1,3})?)$/i.test(value))) return res.status(400).json({ error: "Enter IP addresses, CIDR ranges, or private_ranges, one per line." });
@@ -3253,6 +3270,11 @@ app.post("/api/access-lists/test-ip", (req, res) => {
   if ([...networks, ...denied].some(value => !IP_RANGE_PATTERN.test(value))) return res.status(400).json({ error: "Enter valid IP addresses or CIDR ranges." });
   const deniedHit = denied.length && ipMatchesRanges(ip, denied), allowedHit = !networks.length || ipMatchesRanges(ip, networks);
   const hasLogins = Boolean(list ? (list.credentials?.length || list.groups?.length) : req.body.hasLogins);
+  const satisfyAny = (list ? list.satisfy : req.body.satisfy) === "any" && hasLogins && networks.length > 0;
+  if (satisfyAny && !deniedHit) {
+    // "Any one of the rules": an allowed network skips the login; anyone else is asked to log in.
+    return res.json({ ip, allowed: true, reason: allowedHit ? "The address is in an allowed network, so no login is needed." : "The address is not in an allowed network, so the visitor is asked to log in.", loginRequired: !allowedHit, mode: "any" });
+  }
   const blocked = Boolean(deniedHit) || !allowedHit;
   res.json({ ip, allowed: !blocked, reason: deniedHit ? "The address is in a denied network." : !allowedHit ? "The address is not in any allowed network." : "The network rules allow this address.", loginRequired: !blocked && hasLogins });
 });

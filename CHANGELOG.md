@@ -655,3 +655,10 @@ Verified: `node --check` on both touched browser scripts; a live `node src/serve
 
 - **Needs attention opens the failing domain.** Clicking a "DNS check failed" item now opens the Certificates page with that domain's detail panel already open (error code and hint).
 - **Certificates counts agree with the dashboard.** A domain whose DNS check is failing is counted under Needs attention (and no longer under Healthy) on the Certificates page, including when you click the count to filter.
+
+## v0.18.9
+
+- **Fixed: Access List rules ran in the wrong order.** Caddy runs directives in its own fixed order, not the order they are written, so the login check ran before the network check. A visitor outside the allowed networks was shown the login page, could enter a valid password, and was only then refused with Forbidden. The Access List rules are now emitted inside one Caddy `route` block, which keeps them in written order: denied networks, then the allowed-networks check, then the login. A visitor who is not allowed in is turned away at once, with a 403 page or a dropped connection as set by "Blocked visitors see", before any login page.
+- **Fixed: Access Lists on Redirect hosts were never enforced.** Caddy runs `redir` before every access rule, so a redirect host with an Access List redirected everyone. The redirect now sits inside the same ordered block as the rules, after them. Check any Redirect host that has an Access List.
+- **New: "Visitors get in if they match" on each Access List.** "All the rules" (the default, and the behaviour of every existing list) requires both an allowed network and a login. "Any one of the rules" lets a visitor on an allowed network in with no login and asks everyone else to log in. Denied networks always win. It only matters for a list that has both network rules and logins or groups. A Hosted Site's direct LAN port cannot show a login, so with that port kept open, visitors outside the allowed networks are still refused there.
+- **"Test an address"** reports the "any one" result ("allowed, no login needed" or "asked to log in").
