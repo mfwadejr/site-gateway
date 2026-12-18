@@ -52,6 +52,8 @@ services:
     # Administration > System tab's live resource panel can only show usage
     # against the whole host, which is rarely meaningful on a shared machine.
     # Setting these gives CPU/Memory a real, container-scoped denominator.
+    # (If Docker prints "Your kernel does not support swap limit capabilities ...",
+    # it is harmless: the limit still applies, only without a swap cap.)
     # mem_limit: 2g
     # cpus: "2"
     # Pinning specific cores is also supported instead of (or alongside) a

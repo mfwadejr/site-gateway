@@ -12,7 +12,7 @@
     <img alt="Docker" src="https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white">
     <img alt="Architectures" src="https://img.shields.io/badge/platform-amd64%20%7C%20arm64-5965F2">
     <img alt="Caddy" src="https://img.shields.io/badge/powered%20by-Caddy-1F88C0">
-    <img alt="Version" src="https://img.shields.io/badge/version-0.18.9-62E6A7">
+    <img alt="Version" src="https://img.shields.io/badge/version-0.18.10-62E6A7">
   </p>
   <p>
     <a href="#why-site-gateway">Why Site Gateway</a> ·
@@ -116,6 +116,8 @@ At startup, the container creates the complete `/data` hierarchy, applies `PUID`
 3. Map one path, e.g. `/mnt/user/appdata/site-gateway:/data`.
 4. Set `PUID=99` and `PGID=100` so the container writes to `/data` as the `nobody`/`users` account Unraid expects.
 5. Set `ADMIN_PASSWORD` and `SESSION_SECRET`, then start the container and open `http://UNRAID-IP:8080`.
+
+**Memory-limit warning.** Site Gateway sets no memory limit itself. If a container manager (for example Dockhand) re-creates the container with one, Docker may print "Your kernel does not support swap limit capabilities or the cgroup is not mounted. Memory limited without swap." This is a Docker message, not a Site Gateway error: the container starts normally and the limit still applies, only without a separate swap cap. Check with `docker inspect Site-Gateway --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}'` (a first number other than `0` means a limit is set), clear the limit in your manager if you do not want one, or ignore the message.
 
 For automatic image-based upgrades, Unraid's **Update Container** action pulls the newest `latest` image; if you use Watchtower, `compose.release.yaml` includes its opt-in label.
 

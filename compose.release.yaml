@@ -28,6 +28,8 @@ services:
     # against the whole host. Uncomment and set in .env to give CPU/Memory a
     # real, container-scoped denominator (MEM_LIMIT, e.g. "2g"; CPU_LIMIT,
     # e.g. "2"; or CPUSET, e.g. "0,1", to pin cores instead of a count).
+    # (If Docker prints "Your kernel does not support swap limit capabilities ...",
+    # it is harmless: the limit still applies, only without a swap cap.)
     # mem_limit: ${MEM_LIMIT}
     # cpus: ${CPU_LIMIT}
     # cpuset: ${CPUSET}

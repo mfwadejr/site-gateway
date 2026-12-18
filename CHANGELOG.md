@@ -662,3 +662,7 @@ Verified: `node --check` on both touched browser scripts; a live `node src/serve
 - **Fixed: Access Lists on Redirect hosts were never enforced.** Caddy runs `redir` before every access rule, so a redirect host with an Access List redirected everyone. The redirect now sits inside the same ordered block as the rules, after them. Check any Redirect host that has an Access List.
 - **New: "Visitors get in if they match" on each Access List.** "All the rules" (the default, and the behaviour of every existing list) requires both an allowed network and a login. "Any one of the rules" lets a visitor on an allowed network in with no login and asks everyone else to log in. Denied networks always win. It only matters for a list that has both network rules and logins or groups. A Hosted Site's direct LAN port cannot show a login, so with that port kept open, visitors outside the allowed networks are still refused there.
 - **"Test an address"** reports the "any one" result ("allowed, no login needed" or "asked to log in").
+
+## v0.18.10
+
+- **Docs: the Docker "swap limit" warning.** The README, the in-app manual and the three Compose files now explain that "Your kernel does not support swap limit capabilities or the cgroup is not mounted. Memory limited without swap." comes from Docker, not Site Gateway, appears when a container manager (for example Dockhand on Unraid) re-creates the container with a memory limit, and is harmless: the container starts and the limit still applies, only without a swap cap. Site Gateway itself sets no memory limit. No code changes.
